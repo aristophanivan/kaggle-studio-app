@@ -1,0 +1,97 @@
+[package]
+name = "kaggle-studio-app"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "KaggleStudio"
+path = "src/main.rs"
+
+[dependencies]
+block2 = "0.6"
+chrono = "0.4"
+kaggle-core = { path = "../kaggle-core" }
+libc = "0.2"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", features = [
+    "NSAlert",
+    "NSAppearance",
+    "NSApplication",
+    "NSBezierPath",
+    "NSButton",
+    "NSColor",
+    "NSControl",
+    "NSCursor",
+    "NSEvent",
+    "NSFont",
+    "NSGraphicsContext",
+    "NSImage",
+    "NSMenu",
+    "NSMenuItem",
+    "NSOpenPanel",
+    "NSPasteboard",
+    "NSPopover",
+    "NSResponder",
+    "NSRunningApplication",
+    "NSSavePanel",
+    "NSScreen",
+    "NSScrollView",
+    "NSStackView",
+    "NSStatusBar",
+    "NSStatusBarButton",
+    "NSStatusItem",
+    "NSText",
+    "NSTextField",
+    "NSTrackingArea",
+    "NSView",
+    "NSViewController",
+    "NSWindow",
+    "NSWorkspace",
+] }
+objc2-core-foundation = "0.3"
+objc2-foundation = { version = "0.3", features = [
+    "NSArray",
+    "NSAttributedString",
+    "NSData",
+    "NSDate",
+    "NSDictionary",
+    "NSError",
+    "NSHTTPCookie",
+    "NSKeyValueObserving",
+    "NSNotification",
+    "NSObject",
+    "NSRunLoop",
+    "NSSet",
+    "NSString",
+    "NSTimer",
+    "NSURL",
+    "NSURLRequest",
+    "NSUUID",
+    "NSUserDefaults",
+    "NSValue",
+] }
+objc2-quartz-core = { version = "0.3", features = ["CALayer"] }
+objc2-uniform-type-identifiers = { version = "0.3", features = ["UTType"] }
+objc2-web-kit = { version = "0.3", features = [
+    "WKDownload",
+    "WKDownloadDelegate",
+    "WKFrameInfo",
+    "WKHTTPCookieStore",
+    "WKNavigation",
+    "WKNavigationAction",
+    "WKNavigationDelegate",
+    "WKNavigationResponse",
+    "WKOpenPanelParameters",
+    "WKPreferences",
+    "WKUIDelegate",
+    "WKWebView",
+    "WKWebViewConfiguration",
+    "WKWebpagePreferences",
+    "WKWebsiteDataStore",
+    "WKWindowFeatures",
+] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+url = "2"
+uuid = "1"

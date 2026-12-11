@@ -1,0 +1,10 @@
+/target
+/build
+.DS_Store
+*.swp
+*.swo
+.env
+*.log
+kaggle*.json
+credentials/
+cookies/

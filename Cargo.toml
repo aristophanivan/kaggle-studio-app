@@ -1,0 +1,17 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/kaggle-core",
+    "crates/kag-cli",
+    "crates/kaggle-studio-app",
+]
+
+[workspace.package]
+version = "2.0.0"
+edition = "2021"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
