@@ -50,6 +50,9 @@ kaggle-studio-rs/
 ├── assets/
 │   ├── Info.plist
 │   └── make_icon.swift
+├── skills/
+│   └── kaggle-studio/
+│       └── SKILL.md             # Agent skill for Antigravity / Claude Code / Codex / Cursor
 └── crates/
     ├── kaggle-core/             # Shared config, credential vault, themes, pooled async Kaggle API client
     ├── kag-cli/                 # Native Rust CLI (`kag`) + cleanup worker + Python CLI pass-through
@@ -119,6 +122,18 @@ kag kernels delete owner/my-notebook --save-dir ./saved_run
 # Switch UI themes live
 kag theme monitor obsidian
 kag theme studio light
+```
+
+---
+
+## Agent Skill
+
+An AI agent skill is included at [`skills/kaggle-studio/SKILL.md`](skills/kaggle-studio/SKILL.md) so coding agents (Antigravity, Claude Code, Codex, etc.) can automatically check quotas, pick free accounts, launch competition-accelerator runs with CPU data bridging, share/stop notebooks, and auto-delete with artifact capture.
+
+```bash
+# Example: install globally for Antigravity
+mkdir -p ~/.gemini/config/skills/kaggle-studio
+cp skills/kaggle-studio/SKILL.md ~/.gemini/config/skills/kaggle-studio/SKILL.md
 ```
 
 ---
