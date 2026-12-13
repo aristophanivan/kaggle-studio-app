@@ -684,6 +684,8 @@ struct AutomationRequest {
     target: Option<String>,
     role: Option<String>,
     dry_run: Option<bool>,
+    kernel_id: Option<i64>,
+    session_id: Option<i64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -740,6 +742,9 @@ define_class!(
 
         #[unsafe(method(webView:didFailNavigation:withError:))]
         fn did_fail(&self, _wv: &WKWebView, _nav: Option<&WKNavigation>, err: &NSError) {
+            if err.code() == -999 {
+                return;
+            }
             if let Some(tx) = self.ivars().borrow_mut().take() {
                 let _ = tx.send(Err(err.localizedDescription().to_string()));
             }
@@ -747,6 +752,9 @@ define_class!(
 
         #[unsafe(method(webView:didFailProvisionalNavigation:withError:))]
         fn did_fail_prov(&self, _wv: &WKWebView, _nav: Option<&WKNavigation>, err: &NSError) {
+            if err.code() == -999 {
+                return;
+            }
             if let Some(tx) = self.ivars().borrow_mut().take() {
                 let _ = tx.send(Err(err.localizedDescription().to_string()));
             }
@@ -978,6 +986,21 @@ async fn handle_automation_request(
             )
             .await
         }
+        "list_sessions" => {
+            let Some(acc) = resolve_account_for_rpc(req.account.as_deref()) else {
+                return AutomationResponse::err("Account not found");
+            };
+            list_sessions_headless(acc, req.kernel_id).await
+        }
+        "cancel_session" => {
+            let Some(acc) = resolve_account_for_rpc(req.account.as_deref()) else {
+                return AutomationResponse::err("Account not found");
+            };
+            let Some(sid) = req.session_id else {
+                return AutomationResponse::err("Missing sessionId");
+            };
+            cancel_session_headless(acc, sid).await
+        }
         "stop_notebook" => {
             let Some(acc) = resolve_account_for_rpc(req.account.as_deref()) else {
                 return AutomationResponse::err("Account not found");
@@ -985,7 +1008,7 @@ async fn handle_automation_request(
             let Some(ref_str) = req.kernel_ref else {
                 return AutomationResponse::err("Missing ref");
             };
-            stop_notebook_headless(acc, ref_str, req.dry_run.unwrap_or(false)).await
+            stop_notebook_headless(acc, ref_str, req.kernel_id, req.dry_run.unwrap_or(false)).await
         }
         other => AutomationResponse::err(format!("Unknown action: {other}")),
     }
@@ -1203,30 +1226,85 @@ async fn share_notebook_headless(
     AutomationResponse::ok(format!("Shared {ref_str} with {picked} ({desired_role})"))
 }
 
-async fn stop_notebook_headless(
-    account: AccountConfig,
-    ref_str: String,
-    dry_run: bool,
-) -> AutomationResponse {
-    let url = format!("https://www.kaggle.com/code/{ref_str}");
-    let wv_ptr = match load_offscreen(account.clone(), url).await {
+async fn ensure_kaggle_origin_offscreen(account: AccountConfig) -> Result<usize, String> {
+    // Reuse an already-loaded offscreen WKWebView on www.kaggle.com if it has XSRF-TOKEN
+    let existing_ptr: Option<usize> = {
+        let (tx, rx) = oneshot::channel();
+        let acc_path = account.path.clone();
+        run_on_main(move || {
+            let ptr = OFFSCREEN_LOADERS.with(|map| {
+                map.borrow()
+                    .get(&acc_path)
+                    .map(|loader| Retained::as_ptr(&loader.web_view) as usize)
+            });
+            let _ = tx.send(ptr);
+        });
+        rx.await.ok().flatten()
+    };
+
+    if let Some(ptr) = existing_ptr {
+        let ready = eval_js_bool(
+            ptr,
+            r#"(() => {
+                if (location.hostname !== 'www.kaggle.com') return false;
+                if (location.pathname.includes('/account/login')) return false;
+                return document.cookie.includes('XSRF-TOKEN=');
+            })()"#
+                .to_string(),
+        )
+        .await;
+        if ready {
+            return Ok(ptr);
+        }
+    }
+
+    let wv_ptr = match load_offscreen(account.clone(), "https://www.kaggle.com/code".to_string()).await {
         Ok(p) => p,
-        Err(e) => return AutomationResponse::err(e),
+        Err(e) => {
+            // Even if didFinishNavigation timed out on a slow subresource, the origin & XSRF cookie may already be ready.
+            let fallback_ptr: Option<usize> = {
+                let (tx, rx) = oneshot::channel();
+                let acc_path = account.path.clone();
+                run_on_main(move || {
+                    let ptr = OFFSCREEN_LOADERS.with(|map| {
+                        map.borrow()
+                            .get(&acc_path)
+                            .map(|loader| Retained::as_ptr(&loader.web_view) as usize)
+                    });
+                    let _ = tx.send(ptr);
+                });
+                rx.await.ok().flatten()
+            };
+            if let Some(ptr) = fallback_ptr {
+                if eval_js_bool(
+                    ptr,
+                    "location.hostname === 'www.kaggle.com' && document.cookie.includes('XSRF-TOKEN=')".to_string(),
+                )
+                .await
+                {
+                    ptr
+                } else {
+                    return Err(e);
+                }
+            } else {
+                return Err(e);
+            }
+        }
     };
     wait_js_true(
         wv_ptr,
-        "document.querySelector('h1') || document.querySelector('button')",
-        12.0,
+        "document.cookie.includes('XSRF-TOKEN=') || location.pathname.includes('/account/login')",
+        10.0,
     )
     .await;
-    tokio::time::sleep(std::time::Duration::from_millis(1400)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
 
     let logged_out = eval_js_bool(
         wv_ptr,
         r#"(() => {
             if (location.pathname.includes('/account/login')) return true;
-            if (document.querySelector('a[href*="/account/login"]')) return true;
-            const b = Array.from(document.querySelectorAll('button, [role="button"]'))
+            if (!document.cookie.includes('XSRF-TOKEN=')) return true;
+            const b = Array.from(document.querySelectorAll('button, [role="button"], a'))
               .find(el => { const t = (el.innerText || '').trim(); return t === 'Sign In' || t === 'Login'; });
             return Boolean(b);
         })()"#
@@ -1234,89 +1312,237 @@ async fn stop_notebook_headless(
     )
     .await;
     if logged_out {
-        return AutomationResponse::err(format!(
-            "Web session for {} is not signed in.",
+        return Err(format!(
+            "Web session for {} is not signed in. Sign in once in Kaggle Studio.",
             account.label
         ));
     }
+    Ok(wv_ptr)
+}
 
-    let _ = eval_js_string(
+async fn kaggle_web_rpc(wv_ptr: usize, endpoint: &str, body_json: &str) -> Result<(u16, String), String> {
+    let ep_esc = serde_json::to_string(endpoint).unwrap_or_else(|_| "\"\"".to_string());
+    let body_esc = serde_json::to_string(body_json).unwrap_or_else(|_| "\"{}\"".to_string());
+    let key = format!("__kagRpc_{}", Uuid::new_v4().simple());
+    let script = format!(
+        r#"(() => {{
+            window[{key:?}] = null;
+            (async () => {{
+                try {{
+                    const xsrf = (document.cookie.match(/XSRF-TOKEN=([^;]+)/) || [])[1] || '';
+                    const resp = await fetch({ep_esc}, {{
+                        method: 'POST',
+                        headers: {{
+                            'Content-Type': 'application/json',
+                            'x-xsrf-token': decodeURIComponent(xsrf)
+                        }},
+                        body: {body_esc}
+                    }});
+                    const text = await resp.text();
+                    window[{key:?}] = JSON.stringify({{ ok: true, status: resp.status, body: text }});
+                }} catch (e) {{
+                    window[{key:?}] = JSON.stringify({{ ok: false, error: String(e) }});
+                }}
+            }})();
+            return 'started';
+        }})()"#
+    );
+    let _ = eval_js_string(wv_ptr, script).await?;
+    let ready = wait_js_true(wv_ptr, &format!("window[{key:?}] !== null"), 15.0).await;
+    if !ready {
+        return Err(format!("Timed out calling {endpoint}"));
+    }
+    let raw = eval_js_string(
         wv_ptr,
-        r#"(() => {
-            const btn = Array.from(document.querySelectorAll('button, [role="button"]'))
-              .find(el => (el.innerText || '').includes('View Active Events') || (el.getAttribute('aria-label') || '').includes('Active Events'));
-            if (btn) btn.click();
-            return 'ok';
-        })()"#
-            .to_string(),
+        format!("(() => {{ const v = window[{key:?}]; delete window[{key:?}]; return v || '{{}}'; }})()"),
     )
-    .await;
-    tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+    .await?;
+    let parsed: serde_json::Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    if parsed.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        return Err(parsed
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Web RPC failed")
+            .to_string());
+    }
+    let status = parsed.get("status").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
+    let body = parsed
+        .get("body")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    Ok((status, body))
+}
 
-    if dry_run {
-        let ctrls = eval_js_string(
+async fn list_sessions_headless(account: AccountConfig, kernel_id: Option<i64>) -> AutomationResponse {
+    let wv_ptr = match ensure_kaggle_origin_offscreen(account).await {
+        Ok(p) => p,
+        Err(e) => return AutomationResponse::err(e),
+    };
+
+    let (status, sessions_body) = match kaggle_web_rpc(
+        wv_ptr,
+        "/api/i/kernels.KernelsService/ListKernelSessions",
+        "{}",
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => return AutomationResponse::err(e),
+    };
+    if !(200..300).contains(&status) {
+        return AutomationResponse::err(format!(
+            "ListKernelSessions HTTP {status}: {}",
+            sessions_body.chars().take(240).collect::<String>()
+        ));
+    }
+
+    let mut data = HashMap::new();
+    data.insert("sessions".to_string(), sessions_body);
+
+    if let Some(kid) = kernel_id {
+        let req_body = serde_json::json!({ "kernelId": kid, "pageSize": 5 }).to_string();
+        if let Ok((vstatus, vbody)) = kaggle_web_rpc(
             wv_ptr,
-            r#"JSON.stringify(Array.from(document.querySelectorAll('button, [role="button"]')).map(el => ({ text: (el.innerText || '').trim().replace(/\s+/g, ' ').slice(0, 60), aria: el.getAttribute('aria-label') || '' })).filter(b => /cancel|stop|active event/i.test(b.text + ' ' + b.aria)))"#.to_string(),
+            "/api/i/kernels.KernelsService/ListKernelVersions",
+            &req_body,
         )
         .await
-        .unwrap_or_else(|_| "[]".to_string());
+        {
+            if (200..300).contains(&vstatus) {
+                data.insert("versions".to_string(), vbody);
+            }
+        }
+    }
+
+    let mut resp = AutomationResponse::ok("ok");
+    resp.data = Some(data);
+    resp
+}
+
+async fn cancel_session_headless(account: AccountConfig, session_id: i64) -> AutomationResponse {
+    let wv_ptr = match ensure_kaggle_origin_offscreen(account).await {
+        Ok(p) => p,
+        Err(e) => return AutomationResponse::err(e),
+    };
+    let req_body = serde_json::json!({ "kernelSessionId": session_id }).to_string();
+    match kaggle_web_rpc(
+        wv_ptr,
+        "/api/i/kernels.KernelsService/CancelKernelSession",
+        &req_body,
+    )
+    .await
+    {
+        Ok((status, body)) if (200..300).contains(&status) => {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
+                if let Some(err) = v
+                    .get("errorMessage")
+                    .and_then(|e| e.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    return AutomationResponse::err(format!("CancelKernelSession error: {err}"));
+                }
+            }
+            let mut resp = AutomationResponse::ok(format!("Cancel requested for session {session_id}"));
+            let mut data = HashMap::new();
+            data.insert("body".to_string(), body);
+            resp.data = Some(data);
+            resp
+        }
+        Ok((status, body)) => AutomationResponse::err(format!(
+            "CancelKernelSession HTTP {status}: {}",
+            body.chars().take(240).collect::<String>()
+        )),
+        Err(e) => AutomationResponse::err(e),
+    }
+}
+
+async fn stop_notebook_headless(
+    account: AccountConfig,
+    ref_str: String,
+    kernel_id: Option<i64>,
+    dry_run: bool,
+) -> AutomationResponse {
+    let listed = list_sessions_headless(account.clone(), kernel_id).await;
+    if !listed.ok {
+        return listed;
+    }
+    let data = listed.data.unwrap_or_default();
+    let sessions_val: serde_json::Value = data
+        .get("sessions")
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+
+    let slug = ref_str.rsplit('/').next().unwrap_or(&ref_str).to_lowercase();
+    let mut matched_ids: Vec<i64> = Vec::new();
+    if let Some(arr) = sessions_val.get("sessions").and_then(|s| s.as_array()) {
+        for s in arr {
+            let sid = s.get("kernelRunId").and_then(|x| x.as_i64());
+            let kid = s.get("kernelId").and_then(|x| x.as_i64());
+            let title = s.get("title").and_then(|x| x.as_str()).unwrap_or("").to_lowercase();
+            let norm_title = title.replace([' ', '_', '|'], "-");
+            let matches = (kernel_id.is_some() && kid == kernel_id)
+                || (!slug.is_empty() && (title.contains(&slug) || norm_title.contains(&slug)));
+            if matches {
+                if let Some(id) = sid {
+                    if !matched_ids.contains(&id) {
+                        matched_ids.push(id);
+                    }
+                }
+            }
+        }
+    }
+
+    if matched_ids.is_empty() {
+        if let Some(vraw) = data.get("versions") {
+            if let Ok(vval) = serde_json::from_str::<serde_json::Value>(vraw) {
+                if let Some(items) = vval.get("items").and_then(|x| x.as_array()) {
+                    for item in items {
+                        if let Some(run) = item.get("run") {
+                            let st = run
+                                .get("status")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("")
+                                .to_uppercase();
+                            if matches!(st.as_str(), "QUEUED" | "RUNNING" | "NEW_SCRIPT" | "CANCEL_REQUESTED") {
+                                if let Some(id) = run.get("id").and_then(|x| x.as_i64()) {
+                                    if !matched_ids.contains(&id) {
+                                        matched_ids.push(id);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if dry_run {
         let mut resp = AutomationResponse::ok(format!("Dry run stop probe for {ref_str}"));
-        let mut data = HashMap::new();
-        data.insert("controls".to_string(), ctrls);
-        resp.data = Some(data);
+        let mut out = HashMap::new();
+        out.insert("matchedSessionIds".to_string(), format!("{matched_ids:?}"));
+        if let Some(s) = data.get("sessions") {
+            out.insert("sessions".to_string(), s.clone());
+        }
+        resp.data = Some(out);
         return resp;
     }
 
-    let slug = ref_str.rsplit('/').next().unwrap_or(&ref_str);
-    let esc_slug = serde_json::to_string(slug).unwrap();
-    let stop_src = eval_js_string(
-        wv_ptr,
-        format!(
-            r#"(() => {{
-                const slug = {esc_slug}.toLowerCase();
-                const isCancelControl = (el) => {{
-                    const t = (el.innerText || '').trim().toLowerCase();
-                    const a = (el.getAttribute('aria-label') || '').trim().toLowerCase();
-                    return t === 'cancel' || t === 'cancel run' || t === 'stop' || t === 'stop session'
-                      || a.includes('cancel') || a.includes('stop');
-                }};
-                const titleText = (document.querySelector('h1')?.innerText || '').trim().toLowerCase();
-                for (const box of Array.from(document.querySelectorAll('div, li, section'))) {{
-                    const txt = (box.innerText || '').toLowerCase();
-                    if ((txt.includes(slug) || (titleText && txt.includes(titleText))) && txt.length < 400) {{
-                        const btn = Array.from(box.querySelectorAll('button, [role="button"]')).find(isCancelControl);
-                        if (btn) {{ btn.click(); return 'drawer'; }}
-                    }}
-                }}
-                const direct = Array.from(document.querySelectorAll('button, [role="button"]')).find(isCancelControl);
-                if (direct) {{ direct.click(); return 'page'; }}
-                return '';
-            }})()"#
-        ),
-    )
-    .await
-    .unwrap_or_default();
-
-    if stop_src.is_empty() {
-        return AutomationResponse::err(format!("No active Cancel/Stop button found for {ref_str}."));
+    if matched_ids.is_empty() {
+        return AutomationResponse::err(format!("No active or queued session found for {ref_str}."));
     }
 
-    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
-    let _ = eval_js_string(
-        wv_ptr,
-        r#"(() => {
-            const b = Array.from(document.querySelectorAll('button')).find(x => {
-                const t = (x.innerText || '').trim().toLowerCase();
-                return t === 'confirm' || t === 'cancel run' || t === 'yes, stop' || t === 'stop';
-            });
-            if (b) b.click();
-            return 'ok';
-        })()"#
-            .to_string(),
-    )
-    .await;
-    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
-    AutomationResponse::ok(format!("Stopped {ref_str} via headless WebKit ({stop_src})"))
+    let mut cancelled = Vec::new();
+    for sid in matched_ids {
+        let res = cancel_session_headless(account.clone(), sid).await;
+        if res.ok {
+            cancelled.push(sid);
+        } else {
+            return res;
+        }
+    }
+    AutomationResponse::ok(format!("Cancelled {ref_str} (sessions: {cancelled:?})"))
 }
 
 pub fn start_socket_server(

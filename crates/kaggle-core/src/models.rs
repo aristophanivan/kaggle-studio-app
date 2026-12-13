@@ -73,21 +73,7 @@ impl ActiveKernel {
     pub fn hardware_label(&self) -> String {
         if let Some(shape) = &self.machine_shape {
             if !shape.is_empty() {
-                return match shape.as_str() {
-                    "NvidiaTeslaT4" => "T4".to_string(),
-                    "NvidiaTeslaT4x2" => "T4 x2".to_string(),
-                    "NvidiaTeslaP100" => "P100".to_string(),
-                    "NvidiaL4" | "NvidiaTeslaL4" => "L4".to_string(),
-                    "NvidiaL4x4" => "L4 x4".to_string(),
-                    "NvidiaA100" => "A100".to_string(),
-                    "NvidiaH100" => "H100".to_string(),
-                    "NvidiaRtxPro6000" => "PRO 6000".to_string(),
-                    "TpuV38" => "TPU v3-8".to_string(),
-                    "TpuV5e8" => "TPU v5e-8".to_string(),
-                    other => other
-                        .replace("NvidiaTesla", "")
-                        .replace("Nvidia", ""),
-                };
+                return short_accelerator_label(shape);
             }
         }
         if self.enable_tpu {
@@ -135,18 +121,19 @@ pub fn normalize_accelerator_alias(raw: &str) -> String {
 }
 
 pub fn short_accelerator_label(shape: &str) -> String {
-    match shape {
-        "NvidiaTeslaT4" => "T4".to_string(),
-        "NvidiaTeslaT4x2" => "T4 x2".to_string(),
-        "NvidiaTeslaP100" => "P100".to_string(),
-        "NvidiaL4" | "NvidiaTeslaL4" => "L4".to_string(),
-        "NvidiaL4x4" => "L4 x4".to_string(),
-        "NvidiaA100" => "A100".to_string(),
-        "NvidiaH100" => "H100".to_string(),
-        "NvidiaRtxPro6000" => "PRO 6000".to_string(),
-        "TpuV38" => "TPU v3-8".to_string(),
-        "TpuV5e8" => "TPU v5e-8".to_string(),
-        other => other.replace("NvidiaTesla", "").replace("Nvidia", ""),
+    match shape.to_lowercase().replace(['_', '-', ' '], "").as_str() {
+        "nvidiateslat4" => "T4".to_string(),
+        "nvidiateslat4x2" => "T4 x2".to_string(),
+        "nvidiateslap100" => "P100".to_string(),
+        "nvidial4" | "nvidiateslal4" => "L4".to_string(),
+        "nvidial4x4" => "L4 x4".to_string(),
+        "nvidiaa100" => "A100".to_string(),
+        "nvidiah100" => "H100".to_string(),
+        "nvidiartxpro6000" => "PRO 6000".to_string(),
+        "tpuv38" => "TPU v3-8".to_string(),
+        "tpuv5e8" => "TPU v5e-8".to_string(),
+        "none" | "" => "CPU".to_string(),
+        _ => shape.replace("NvidiaTesla", "").replace("Nvidia", ""),
     }
 }
 

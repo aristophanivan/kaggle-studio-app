@@ -141,7 +141,9 @@ async fn run() -> i32 {
         "kernels" => match sub_args.first().map(|s| s.as_str()) {
             Some("shared") => cmd_kernels_shared(&api, &accounts, account_query.as_deref(), use_all, as_json).await,
             Some("share") => cmd_kernels_share(&accounts, account_query.as_deref(), &sub_args[1..]),
-            Some("stop") => cmd_kernels_stop(&api, &accounts, account_query.as_deref(), &sub_args[1..]).await,
+            Some("stop" | "cancel") => {
+                cmd_kernels_stop(&api, &accounts, account_query.as_deref(), &sub_args[1..], use_all, as_json).await
+            }
             Some("delete" | "rm") => cmd_kernels_delete(&api, &accounts, account_query.as_deref(), &sub_args[1..]).await,
             Some("list") => cmd_kernels_list(&api, &accounts, account_query.as_deref(), &sub_args[1..], as_json).await,
             Some("status") => cmd_kernels_status(&api, &accounts, account_query.as_deref(), &sub_args[1..], as_json).await,
@@ -1565,7 +1567,7 @@ async fn cmd_cleanup_worker(
             while Instant::now() < max_wait {
                 if let Ok(st) = api.get_kernel_status(auth, owner, slug).await {
                     let status = st.get("status").and_then(|x| x.as_str()).unwrap_or("").to_uppercase();
-                    if matches!(status.as_str(), "COMPLETE" | "ERROR" | "CANCELLED") {
+                    if matches!(status.as_str(), "COMPLETE" | "ERROR" | "CANCELLED" | "CANCEL_ACKNOWLEDGED") {
                         println!("[{}] Kernel reached terminal state: {status}", ts());
                         break;
                     }
@@ -1582,7 +1584,7 @@ async fn cmd_cleanup_worker(
                 if !artifacts_saved {
                     if let Ok(st) = api.get_kernel_status(auth, owner, slug).await {
                         let status = st.get("status").and_then(|x| x.as_str()).unwrap_or("").to_uppercase();
-                        if matches!(status.as_str(), "COMPLETE" | "ERROR" | "CANCELLED") {
+                        if matches!(status.as_str(), "COMPLETE" | "ERROR" | "CANCELLED" | "CANCEL_ACKNOWLEDGED") {
                             if let Some(dir) = &save_dir {
                                 if let Ok((files, has_log)) =
                                     save_kernel_artifacts(api, auth, owner, slug, dir).await
@@ -1605,7 +1607,7 @@ async fn cmd_cleanup_worker(
                 if matches!(status.as_str(), "RUNNING" | "QUEUED") {
                     println!("[{}] Deadline reached while {status}; stopping kernel before deletion...", ts());
                     let stop_args = vec![kernel_ref.to_string()];
-                    let _ = cmd_kernels_stop(api, accounts, Some(username), &stop_args).await;
+                    let _ = cmd_kernels_stop(api, accounts, Some(username), &stop_args, false, false).await;
                     tokio::time::sleep(Duration::from_secs(5)).await;
                 }
             }
@@ -2428,17 +2430,459 @@ async fn cmd_competitions_accelerators(
     }
 }
 
+#[derive(Debug, Clone)]
+struct DiscoveredSession {
+    account: String,
+    session_id: i64,
+    kernel_id: Option<i64>,
+    title: String,
+    session_type: String,
+    accelerator: String,
+    status: String,
+    version_number: Option<i64>,
+}
+
+fn parse_studio_sessions_payload(
+    account_name: &str,
+    resp: &Value,
+) -> (Vec<DiscoveredSession>, Vec<(i64, String, Option<i64>)>) {
+    let mut sessions = Vec::new();
+    let mut version_runs = Vec::new();
+
+    if let Some(s_raw) = resp
+        .get("data")
+        .and_then(|d| d.get("sessions"))
+        .and_then(|x| x.as_str())
+    {
+        if let Ok(s_val) = serde_json::from_str::<Value>(s_raw) {
+            if let Some(arr) = s_val.get("sessions").and_then(|x| x.as_array()) {
+                for item in arr {
+                    let Some(sid) = item.get("kernelRunId").and_then(|x| x.as_i64()) else {
+                        continue;
+                    };
+                    let kid = item.get("kernelId").and_then(|x| x.as_i64());
+                    let title = item
+                        .get("title")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let stype = item
+                        .get("type")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("BATCH")
+                        .to_string();
+                    let accel_raw = item
+                        .get("accelerator")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("");
+                    let accel = short_accelerator_label(accel_raw);
+                    let ver = item.get("versionNumber").and_then(|x| x.as_i64());
+                    sessions.push(DiscoveredSession {
+                        account: account_name.to_string(),
+                        session_id: sid,
+                        kernel_id: kid,
+                        title,
+                        session_type: stype,
+                        accelerator: accel,
+                        status: "ACTIVE".to_string(),
+                        version_number: ver,
+                    });
+                }
+            }
+        }
+    }
+
+    if let Some(v_raw) = resp
+        .get("data")
+        .and_then(|d| d.get("versions"))
+        .and_then(|x| x.as_str())
+    {
+        if let Ok(v_val) = serde_json::from_str::<Value>(v_raw) {
+            if let Some(items) = v_val.get("items").and_then(|x| x.as_array()) {
+                for item in items {
+                    if let Some(run) = item.get("run") {
+                        let st = run
+                            .get("status")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("")
+                            .to_uppercase();
+                        let ver = item
+                            .get("version")
+                            .and_then(|v| v.get("versionNumber"))
+                            .and_then(|x| x.as_i64());
+                        if let Some(rid) = run.get("id").and_then(|x| x.as_i64()) {
+                            version_runs.push((rid, st, ver));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    (sessions, version_runs)
+}
+
+async fn cancel_session_with_fallback(
+    api: &KaggleApiClient,
+    acc: &EnrichedAccount,
+    session_id: i64,
+) -> Result<&'static str, String> {
+    let mut v1_err: Option<String> = None;
+    if let Ok(auth) = require_auth(acc) {
+        match api.cancel_kernel_session(auth, session_id).await {
+            Ok(resp) => {
+                if let Some(err) = resp
+                    .get("errorMessage")
+                    .and_then(|e| e.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    v1_err = Some(err.to_string());
+                } else {
+                    return Ok("v1 API");
+                }
+            }
+            Err(e) => v1_err = Some(e),
+        }
+    }
+
+    match studio_rpc(&json!({
+        "action": "cancel_session",
+        "account": acc.config.path,
+        "sessionId": session_id,
+    })) {
+        Ok(resp) if resp.get("ok").and_then(|v| v.as_bool()) == Some(true) => Ok("web API"),
+        Ok(resp) => {
+            let msg = resp
+                .get("message")
+                .and_then(|m| m.as_str())
+                .unwrap_or("Web cancel failed");
+            match v1_err {
+                Some(e1) => Err(format!("v1 API: {e1}; web API: {msg}")),
+                None => Err(msg.to_string()),
+            }
+        }
+        Err(e2) => match v1_err {
+            Some(e1) => Err(format!("v1 API: {e1}; web API: {e2}")),
+            None => Err(e2),
+        },
+    }
+}
+
+async fn discover_all_sessions_for_account(
+    api: &KaggleApiClient,
+    acc: &EnrichedAccount,
+    queued_only: bool,
+) -> Result<Vec<DiscoveredSession>, String> {
+    let studio_res = studio_rpc(&json!({
+        "action": "list_sessions",
+        "account": acc.config.path,
+    }));
+
+    let mut sessions: Vec<DiscoveredSession> = match studio_res {
+        Ok(resp) if resp.get("ok").and_then(|v| v.as_bool()) == Some(true) => {
+            parse_studio_sessions_payload(&acc.username, &resp).0
+        }
+        Ok(resp) => {
+            return Err(resp
+                .get("message")
+                .and_then(|m| m.as_str())
+                .unwrap_or("Failed to list sessions via Kaggle Studio")
+                .to_string());
+        }
+        Err(e) => return Err(e),
+    };
+
+    // Enrich with status from v1 snapshot (identifies QUEUED vs RUNNING and catches brand-new QUEUED runs)
+    let snap = api.fetch_snapshot(acc).await;
+    let mut title_status: HashMap<String, String> = HashMap::new();
+    for k in &snap.active_kernels {
+        title_status.insert(k.title.to_lowercase(), k.status.display_label().to_string());
+    }
+    for s in &mut sessions {
+        if let Some(st) = title_status.get(&s.title.to_lowercase()) {
+            s.status = st.clone();
+        }
+    }
+
+    // For any QUEUED/RUNNING kernel in v1 snapshot that wasn't returned by ListKernelSessions yet,
+    // query ListKernelVersions via Studio using its kernelId to grab the queued run.id.
+    if let Ok(auth) = require_auth(acc) {
+        for k in &snap.active_kernels {
+            let already = sessions
+                .iter()
+                .any(|s| !s.title.is_empty() && s.title.eq_ignore_ascii_case(&k.title));
+            if already {
+                continue;
+            }
+            if let Some((owner, slug)) = k.kernel_ref.split_once('/') {
+                if let Ok(det) = api.get_kernel(auth, owner, slug).await {
+                    if let Some(kid) = det
+                        .get("metadata")
+                        .and_then(|m| m.get("id"))
+                        .and_then(|id| id.as_i64())
+                    {
+                        if let Ok(vresp) = studio_rpc(&json!({
+                            "action": "list_sessions",
+                            "account": acc.config.path,
+                            "kernelId": kid,
+                        })) {
+                            let (_, vruns) = parse_studio_sessions_payload(&acc.username, &vresp);
+                            for (rid, st, ver) in vruns {
+                                if matches!(st.as_str(), "QUEUED" | "RUNNING" | "NEW_SCRIPT" | "CANCEL_REQUESTED")
+                                    && !sessions.iter().any(|s| s.session_id == rid)
+                                {
+                                    sessions.push(DiscoveredSession {
+                                        account: acc.username.clone(),
+                                        session_id: rid,
+                                        kernel_id: Some(kid),
+                                        title: k.title.clone(),
+                                        session_type: "BATCH".to_string(),
+                                        accelerator: k.hardware_label(),
+                                        status: st,
+                                        version_number: ver,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // If --queued filter is requested, resolve exact status via ListKernelVersions for any session still marked ACTIVE
+    if queued_only {
+        for s in &mut sessions {
+            if s.status == "ACTIVE" {
+                if let Some(kid) = s.kernel_id {
+                    if let Ok(vresp) = studio_rpc(&json!({
+                        "action": "list_sessions",
+                        "account": acc.config.path,
+                        "kernelId": kid,
+                    })) {
+                        let (_, vruns) = parse_studio_sessions_payload(&acc.username, &vresp);
+                        if let Some((_, st, _)) = vruns.into_iter().find(|(rid, _, _)| *rid == s.session_id) {
+                            s.status = st;
+                        }
+                    }
+                }
+            }
+        }
+        sessions.retain(|s| matches!(s.status.as_str(), "QUEUED" | "NEW_SCRIPT"));
+    }
+
+    Ok(sessions)
+}
+
 async fn cmd_kernels_stop(
     api: &KaggleApiClient,
     accounts: &[EnrichedAccount],
     account_query: Option<&str>,
     args: &[String],
+    global_all: bool,
+    global_json: bool,
 ) -> i32 {
-    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help") {
-        println!("Usage: kag kernels stop <owner/kernel-slug> [--session-id <id>] [--dry-run] [--open]");
+    if args.is_empty() && !global_all {
+        println!(
+            "Usage:\n  \
+               kag [-a <acc>] kernels stop|cancel <owner/kernel-slug> [--session-id <id>] [--dry-run] [--open]\n  \
+               kag [-a <acc>] kernels stop|cancel --all [--queued] [--all-accounts] [--dry-run] [--json]\n  \
+               kag kernels stop|cancel --all-accounts [--queued] [--dry-run] [--json]\n\n\
+             Options:\n  \
+               --all            Cancel all active & queued kernels on the target account\n  \
+               --all-accounts   Cancel across all configured Kaggle accounts (implies --all)\n  \
+               --queued         Only cancel queued / not-yet-started kernels\n  \
+               --session-id ID  Cancel a specific Kaggle kernelSessionId directly\n  \
+               --dry-run        Show matching sessions without cancelling\n  \
+               --json           Output structured JSON\n  \
+               --open           Open notebook in Kaggle Studio instead"
+        );
         return 0;
     }
-    let ref_str = &args[0];
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        println!(
+            "Usage:\n  \
+               kag [-a <acc>] kernels stop|cancel <owner/kernel-slug> [--session-id <id>] [--dry-run] [--open]\n  \
+               kag [-a <acc>] kernels stop|cancel --all [--queued] [--all-accounts] [--dry-run] [--json]\n  \
+               kag kernels stop|cancel --all-accounts [--queued] [--dry-run] [--json]"
+        );
+        return 0;
+    }
+
+    let open_ui = args.iter().any(|a| a == "--open");
+    let dry_run = args.iter().any(|a| a == "--dry-run");
+    let as_json = global_json || args.iter().any(|a| a == "--json");
+    let queued_only = args.iter().any(|a| a == "--queued");
+    let all_accounts = global_all || args.iter().any(|a| a == "--all-accounts");
+    let cancel_all = all_accounts || queued_only || args.iter().any(|a| a == "--all");
+    let mut session_id: Option<i64> = args
+        .iter()
+        .position(|a| a == "--session-id")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|s| s.parse::<i64>().ok());
+
+    let positional_ref: Option<&str> = args
+        .iter()
+        .enumerate()
+        .find(|(idx, a)| {
+            !a.starts_with('-')
+                && !(*idx > 0 && args[*idx - 1] == "--session-id")
+        })
+        .map(|(_, a)| a.as_str());
+
+    // Bulk mode: --all / --all-accounts / --queued (without a single kernel ref)
+    if cancel_all && positional_ref.is_none() {
+        let target_accounts: Vec<&EnrichedAccount> = if all_accounts {
+            accounts.iter().collect()
+        } else {
+            match resolve_account(accounts, account_query) {
+                Ok(a) => vec![a],
+                Err(e) => return die(&e),
+            }
+        };
+
+        let mut all_discovered: Vec<(&EnrichedAccount, DiscoveredSession)> = Vec::new();
+        let mut errors: Vec<String> = Vec::new();
+
+        for acc in &target_accounts {
+            match discover_all_sessions_for_account(api, acc, queued_only).await {
+                Ok(list) => {
+                    for s in list {
+                        all_discovered.push((*acc, s));
+                    }
+                }
+                Err(e) => errors.push(format!("{}: {e}", acc.username)),
+            }
+        }
+
+        if dry_run {
+            if as_json {
+                let items: Vec<Value> = all_discovered
+                    .iter()
+                    .map(|(_, s)| {
+                        json!({
+                            "account": s.account,
+                            "session_id": s.session_id,
+                            "kernel_id": s.kernel_id,
+                            "title": s.title,
+                            "type": s.session_type,
+                            "accelerator": s.accelerator,
+                            "status": s.status,
+                            "version_number": s.version_number,
+                        })
+                    })
+                    .collect();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "dry_run": true,
+                        "queued_only": queued_only,
+                        "sessions": items,
+                        "errors": errors,
+                    }))
+                    .unwrap()
+                );
+            } else {
+                if all_discovered.is_empty() {
+                    println!(
+                        "No {} kernels found across {}.",
+                        if queued_only { "queued" } else { "active or queued" },
+                        if all_accounts { "all accounts" } else { &target_accounts[0].username }
+                    );
+                } else {
+                    println!(
+                        "Dry run — would cancel {} session(s):",
+                        all_discovered.len()
+                    );
+                    for (_, s) in &all_discovered {
+                        println!(
+                            "  [{}] session={} | {} | {} | {} | {}",
+                            s.account, s.session_id, s.status, s.session_type, s.accelerator, s.title
+                        );
+                    }
+                }
+                for e in &errors {
+                    eprintln!("Warning: {e}");
+                }
+            }
+            return if errors.is_empty() { 0 } else { 1 };
+        }
+
+        if all_discovered.is_empty() {
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "cancelled": [],
+                        "errors": errors,
+                    }))
+                    .unwrap()
+                );
+            } else {
+                println!(
+                    "No {} kernels to cancel ({}).",
+                    if queued_only { "queued" } else { "active or queued" },
+                    if all_accounts {
+                        "all accounts".to_string()
+                    } else {
+                        format!(
+                            "account: {}; use --all-accounts to include all accounts",
+                            target_accounts[0].username
+                        )
+                    }
+                );
+                for e in &errors {
+                    eprintln!("Warning: {e}");
+                }
+            }
+            return if errors.is_empty() { 0 } else { 1 };
+        }
+
+        let mut cancelled_json = Vec::new();
+        for (acc, s) in &all_discovered {
+            match cancel_session_with_fallback(api, acc, s.session_id).await {
+                Ok(via) => {
+                    if !as_json {
+                        println!(
+                            "Cancelled [{}] session={} ({} | {} | {}) via {via}.",
+                            s.account, s.session_id, s.status, s.accelerator, s.title
+                        );
+                    }
+                    cancelled_json.push(json!({
+                        "account": s.account,
+                        "session_id": s.session_id,
+                        "title": s.title,
+                        "status": s.status,
+                        "via": via,
+                    }));
+                }
+                Err(e) => {
+                    let msg = format!("[{}] session={} ({}): {e}", s.account, s.session_id, s.title);
+                    if !as_json {
+                        eprintln!("Failed to cancel {msg}");
+                    }
+                    errors.push(msg);
+                }
+            }
+        }
+
+        if as_json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "cancelled": cancelled_json,
+                    "errors": errors,
+                }))
+                .unwrap()
+            );
+        }
+        return if errors.is_empty() { 0 } else { 1 };
+    }
+
+    // Single kernel mode
+    let Some(ref_str) = positional_ref else {
+        return die("Specify '<owner>/<kernel-slug>' or '--all' / '--all-accounts'.");
+    };
     let Some((owner, slug)) = ref_str.split_once('/') else {
         return die("Kernel must be in '<owner>/<kernel-slug>' format.");
     };
@@ -2446,58 +2890,187 @@ async fn cmd_kernels_stop(
         Ok(a) => a,
         Err(e) => return die(&e),
     };
-    let open_ui = args.iter().any(|a| a == "--open");
-    let dry_run = args.iter().any(|a| a == "--dry-run");
-    let mut session_id: Option<i64> = args
-        .iter()
-        .position(|a| a == "--session-id")
-        .and_then(|i| args.get(i + 1))
-        .and_then(|s| s.parse::<i64>().ok());
-
-    if !dry_run && session_id.is_none() {
-        if let Ok(auth) = require_auth(acc) {
-            session_id = api.search_kernel_session_id(auth, slug).await;
-        }
-    }
-
-    if let (Some(sid), false) = (session_id, dry_run) {
-        let auth = match require_auth(acc) {
-            Ok(a) => a,
-            Err(e) => return die(&e),
-        };
-        return match api.cancel_kernel_session(auth, sid).await {
-            Ok(resp) => {
-                if let Some(err) = resp.get("errorMessage").and_then(|e| e.as_str()).filter(|e| !e.is_empty()) {
-                    die(&format!("Cancel error: {err}"))
-                } else {
-                    println!("Cancel requested for session {sid} ({ref_str}).");
-                    0
-                }
-            }
-            Err(e) => die(&e),
-        };
-    }
 
     if open_ui {
         return cmd_open(accounts, &[acc.username.clone(), format!("https://www.kaggle.com/code/{ref_str}")]);
     }
 
+    // Fast path: explicit --session-id
+    if let (Some(sid), false) = (session_id, dry_run) {
+        return match cancel_session_with_fallback(api, acc, sid).await {
+            Ok(via) => {
+                if as_json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "ok": true,
+                            "ref": ref_str,
+                            "session_id": sid,
+                            "via": via,
+                        }))
+                        .unwrap()
+                    );
+                } else {
+                    println!("Cancel requested for session {sid} ({ref_str}) via {via}.");
+                }
+                0
+            }
+            Err(e) => die(&format!("Cancel error: {e}")),
+        };
+    }
+
+    // Resolve kernelId + title from v1 GetKernel
+    let mut kernel_id: Option<i64> = None;
+    let mut kernel_title = String::new();
+    if let Ok(auth) = require_auth(acc) {
+        if let Ok(det) = api.get_kernel(auth, owner, slug).await {
+            kernel_id = det
+                .get("metadata")
+                .and_then(|m| m.get("id"))
+                .and_then(|id| id.as_i64());
+            kernel_title = det
+                .get("metadata")
+                .and_then(|m| m.get("title"))
+                .and_then(|t| t.as_str())
+                .unwrap_or("")
+                .to_string();
+        }
+    }
+
+    let mut matched_ids: Vec<(i64, String)> = Vec::new();
+    let mut studio_err: Option<String> = None;
+
     match studio_rpc(&json!({
-        "action": "stop_notebook",
+        "action": "list_sessions",
         "account": acc.config.path,
-        "ref": ref_str,
-        "dryRun": dry_run,
+        "kernelId": kernel_id,
     })) {
         Ok(resp) if resp.get("ok").and_then(|v| v.as_bool()) == Some(true) => {
-            println!("{}", resp.get("message").and_then(|m| m.as_str()).unwrap_or("Stopped"));
-            if let Some(data) = resp.get("data") {
-                println!("{data}");
+            let (sessions, version_runs) = parse_studio_sessions_payload(&acc.username, &resp);
+            let slug_low = slug.to_lowercase();
+            let title_low = kernel_title.to_lowercase();
+            for s in &sessions {
+                let st_low = s.title.to_lowercase();
+                let norm = st_low.replace([' ', '_', '|'], "-");
+                let is_match = (kernel_id.is_some() && s.kernel_id == kernel_id)
+                    || (!title_low.is_empty() && st_low == title_low)
+                    || (!slug_low.is_empty() && (st_low.contains(&slug_low) || norm.contains(&slug_low)));
+                if is_match && !matched_ids.iter().any(|(id, _)| *id == s.session_id) {
+                    // Check exact run status from version_runs if available
+                    let st = version_runs
+                        .iter()
+                        .find(|(rid, _, _)| *rid == s.session_id)
+                        .map(|(_, st, _)| st.clone())
+                        .unwrap_or_else(|| s.status.clone());
+                    matched_ids.push((s.session_id, st));
+                }
             }
-            0
+            // Also check ListKernelVersions for any QUEUED/RUNNING/NEW_SCRIPT run not yet in ListKernelSessions
+            for (rid, st, _) in &version_runs {
+                if matches!(st.as_str(), "QUEUED" | "RUNNING" | "NEW_SCRIPT" | "CANCEL_REQUESTED")
+                    && !matched_ids.iter().any(|(id, _)| *id == *rid)
+                {
+                    matched_ids.push((*rid, st.clone()));
+                }
+            }
         }
-        Ok(resp) => die(resp.get("message").and_then(|m| m.as_str()).unwrap_or("Failed to stop notebook.")),
-        Err(e) => die(&e),
+        Ok(resp) => {
+            studio_err = resp
+                .get("message")
+                .and_then(|m| m.as_str())
+                .map(|s| s.to_string());
+        }
+        Err(e) => studio_err = Some(e),
     }
+
+    // Fallback to SearchApiService if Studio didn't find a session
+    if matched_ids.is_empty() && session_id.is_none() {
+        if let Ok(auth) = require_auth(acc) {
+            if let Some(sid) = api.search_kernel_session_id(auth, slug).await {
+                session_id = Some(sid);
+            }
+        }
+    }
+    if let Some(sid) = session_id {
+        if !matched_ids.iter().any(|(id, _)| *id == sid) {
+            matched_ids.push((sid, "ACTIVE".to_string()));
+        }
+    }
+
+    if dry_run {
+        if as_json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "dry_run": true,
+                    "ref": ref_str,
+                    "kernel_id": kernel_id,
+                    "matched_sessions": matched_ids.iter().map(|(id, st)| json!({"session_id": id, "status": st})).collect::<Vec<_>>(),
+                    "studio_warning": studio_err,
+                }))
+                .unwrap()
+            );
+        } else if matched_ids.is_empty() {
+            println!("Dry run: no active or queued session found for {ref_str}.");
+            if let Some(err) = studio_err {
+                eprintln!("Note: {err}");
+            }
+        } else {
+            println!("Dry run: would cancel {ref_str}:");
+            for (sid, st) in &matched_ids {
+                println!("  session={sid} | status={st}");
+            }
+        }
+        return 0;
+    }
+
+    if matched_ids.is_empty() {
+        let mut status_hint = String::new();
+        if let Ok(auth) = require_auth(acc) {
+            if let Ok(v) = api.get_kernel_status(auth, owner, slug).await {
+                if let Some(st) = v.get("status").and_then(|x| x.as_str()) {
+                    status_hint = format!(" (current status: {st})");
+                }
+            }
+        }
+        let extra = studio_err
+            .map(|e| format!(" [{e}]"))
+            .unwrap_or_default();
+        return die(&format!(
+            "No active or queued session found for {ref_str}{status_hint}.{extra}"
+        ));
+    }
+
+    let mut exit_code = 0;
+    let mut results = Vec::new();
+    for (sid, st) in matched_ids {
+        match cancel_session_with_fallback(api, acc, sid).await {
+            Ok(via) => {
+                if !as_json {
+                    println!("Cancel requested for session {sid} ({ref_str}, was {st}) via {via}.");
+                }
+                results.push(json!({"session_id": sid, "previous_status": st, "ok": true, "via": via}));
+            }
+            Err(e) => {
+                exit_code = 1;
+                if !as_json {
+                    eprintln!("Cancel error for session {sid} ({ref_str}): {e}");
+                }
+                results.push(json!({"session_id": sid, "previous_status": st, "ok": false, "error": e}));
+            }
+        }
+    }
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "ref": ref_str,
+                "results": results,
+            }))
+            .unwrap()
+        );
+    }
+    exit_code
 }
 
 fn cmd_kernels_share(accounts: &[EnrichedAccount], account_query: Option<&str>, args: &[String]) -> i32 {
@@ -2964,7 +3537,8 @@ Notebooks & Datasets (Native Rust + Headless Studio):\n  \
   kag datasets unshare <owner/slug> --group <slug> | --user <user>\n  \
   kag kernels shared [-a <acc>]        List notebooks shared with account\n  \
   kag kernels share <owner/slug> --group <slug> [--role writer|reader]\n  \
-  kag kernels stop <owner/slug>        Stop running notebook invisibly in background\n  \
+  kag kernels stop|cancel <owner/slug> [--dry-run]   Cancel a queued or running kernel\n  \
+  kag kernels cancel --all [--queued] [--all-accounts] [--dry-run]  Cancel all active/queued kernels\n  \
   kag kernels delete <owner/slug> [--save-dir <dir>]  Save artifacts & delete kernel\n  \
   kag [-a <acc>] kernels run <file> -c <comp> [--data-competition <c2>] [--accelerator auto|pro6000] [--auto-delete 5m|after-finish]\n  \
   kag [-a <acc>] kernels push [-p <dir>] [-c <comp>] [--data-competition <c2>] [--accelerator auto] [--auto-delete 5m|after-finish]\n  \

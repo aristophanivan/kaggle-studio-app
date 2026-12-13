@@ -131,10 +131,18 @@ kag kernels share <owner>/<slug> --all-accounts --role reader
 kag kernels share <owner>/<slug> --user <username> --role writer
 kag kernels share <owner>/<slug> --group <group-slug> --dry-run
 
-# Stop (cancel) a running notebook session
-kag kernels stop <owner>/<slug>
-kag kernels stop <owner>/<slug> --dry-run
-kag kernels stop <owner>/<slug> --session-id <id>
+# Stop / cancel a queued (not-yet-started) or running kernel session
+kag kernels cancel <owner>/<slug>                 # Alias: kag kernels stop <owner>/<slug>
+kag kernels cancel <owner>/<slug> --dry-run       # Resolve session IDs without cancelling
+kag kernels cancel <owner>/<slug> --session-id <id>
+
+# Bulk cancel all active + queued kernels on one account or across all accounts
+kag -a <acc> kernels cancel --all [--dry-run] [--json]
+kag kernels cancel --all-accounts [--dry-run] [--json]
+
+# Cancel only QUEUED / not-yet-started kernels
+kag -a <acc> kernels cancel --queued [--dry-run]
+kag kernels cancel --queued --all-accounts [--dry-run]
 ```
 
 **Requirement for invisible web actions:** The owner account must have been signed into `Kaggle Studio` once (cookies live in `~/Library/WebKit/com.ivan.kagglestudio/WebsiteDataStore/` with automatic backup in `~/.config/kaggle-bar/cookies/`). If `kag` reports that the web session is not signed in, open the account tab via `kag open <acc>`.

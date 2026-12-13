@@ -252,41 +252,58 @@ impl KaggleApiClient {
     }
 
     async fn fetch_active_kernels(&self, auth: &AuthKind) -> Result<Vec<ActiveKernel>, String> {
-        let raw_list: RawListKernelsResponse = self
-            .post_typed(
+        let list_url = format!("{KERNELS_BASE}/ListKernels");
+        let (by_run_res, by_created_res) = tokio::join!(
+            self.post_typed::<RawListKernelsResponse>(
                 auth,
-                &format!("{KERNELS_BASE}/ListKernels"),
+                &list_url,
                 json!({
                     "group": "PROFILE",
                     "sortBy": "DATE_RUN",
                     "pageSize": 20
                 }),
+            ),
+            self.post_typed::<RawListKernelsResponse>(
+                auth,
+                &list_url,
+                json!({
+                    "group": "PROFILE",
+                    "sortBy": "DATE_CREATED",
+                    "pageSize": 8
+                }),
             )
-            .await
-            .map_err(|(_, e)| e)?;
+        );
+        let raw_list = by_run_res.map_err(|(_, e)| e)?;
 
         let cutoff = Utc::now() - Duration::hours(24);
-        let candidates: Vec<RawKernelMeta> = raw_list
-            .kernels
-            .unwrap_or_default()
-            .into_iter()
-            .enumerate()
-            .filter(|(idx, item)| {
-                let Some(ref_str) = item.kernel_ref.as_deref() else {
-                    return false;
-                };
-                if !ref_str.contains('/') {
-                    return false;
-                }
-                if *idx < 5 {
-                    return true;
-                }
-                parse_iso8601(item.last_run_time.as_deref())
+        let mut seen = std::collections::HashSet::new();
+        let mut candidates: Vec<RawKernelMeta> = Vec::new();
+
+        for (idx, item) in raw_list.kernels.unwrap_or_default().into_iter().enumerate() {
+            let Some(ref_str) = item.kernel_ref.as_deref() else {
+                continue;
+            };
+            if !ref_str.contains('/') {
+                continue;
+            }
+            let recent = idx < 5
+                || parse_iso8601(item.last_run_time.as_deref())
                     .map(|dt| dt >= cutoff)
-                    .unwrap_or(false)
-            })
-            .map(|(_, item)| item)
-            .collect();
+                    .unwrap_or(false);
+            if recent && seen.insert(ref_str.to_string()) {
+                candidates.push(item);
+            }
+        }
+        if let Ok(created_list) = by_created_res {
+            for item in created_list.kernels.unwrap_or_default() {
+                let Some(ref_str) = item.kernel_ref.as_deref() else {
+                    continue;
+                };
+                if ref_str.contains('/') && seen.insert(ref_str.to_string()) {
+                    candidates.push(item);
+                }
+            }
+        }
 
         let futs = candidates
             .into_iter()

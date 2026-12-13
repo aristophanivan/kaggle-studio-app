@@ -76,8 +76,13 @@ kag -a 1 kernels run train.py \
 kag kernels share owner/my-notebook --group my-team --role writer
 kag datasets share owner/my-dataset --all-accounts --role reader
 
-# Остановка и удаление ноутбука (с сохранением логов и output)
-kag kernels stop owner/my-notebook
+# Отмена любого кернела (включая QUEUED / ещё не стартовавшие) или массовая отмена
+kag kernels cancel owner/my-notebook             # также работает kag kernels stop
+kag -a 1 kernels cancel --all                    # отменить все активные и queued на аккаунте
+kag kernels cancel --all-accounts                # отменить вообще все кернелы по всем аккаунтам
+kag kernels cancel --queued --all-accounts       # отменить только стоящие в очереди (QUEUED)
+
+# Удаление ноутбука (с сохранением логов и output)
 kag kernels delete owner/my-notebook --save-dir ./saved_run
 
 # Переключение тем на лету
