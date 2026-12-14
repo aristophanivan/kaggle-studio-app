@@ -87,6 +87,18 @@ impl ActiveKernel {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PublicScoredKernel {
+    pub kernel_ref: String,
+    pub title: String,
+    pub best_public_score: f64,
+    pub script_version_id: Option<i64>,
+    pub has_linked_submission: bool,
+    pub has_data_output_files: bool,
+    pub is_gpu_enabled: bool,
+    pub total_votes: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompetitionAcceleratorInfo {
     pub machine_shape: String,
     pub label: String,

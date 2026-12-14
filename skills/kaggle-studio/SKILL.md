@@ -168,6 +168,12 @@ kag -a <acc> competitions submit -c <comp> -f <submission.csv> -m "description"
 kag -a <acc> competitions submissions -c <comp>
 kag -a <acc> competitions leaderboard -c <comp>
 
+# Autonomous public-kernel scanner & auto-submitter (pure CLI, no agent needed)
+# Scans public kernels on entered competitions; if a public kernel beats the account's best LB score,
+# clones it to the account, runs it, waits for completion, and submits the output automatically.
+kag -a <acc> autosubmit -c <comp> [-c <comp2>] [--watch 30m] [--dry-run] [--json]
+kag -a <acc> autosubmit --all-entered [--watch 30m] [--min-delta 0.001] [--no-submit]
+
 # Open visible Kaggle Studio window directly on an account / URL
 kag open <acc>
 kag open <acc> https://www.kaggle.com/code/<owner>/<slug>

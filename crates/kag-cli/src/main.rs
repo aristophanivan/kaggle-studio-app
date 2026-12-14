@@ -83,14 +83,14 @@ async fn run() -> i32 {
     let cmd = rest[0].as_str();
     let mut sub_args: Vec<String> = rest[1..].to_vec();
 
-    if matches!(cmd, "accounts" | "status" | "running" | "quota" | "groups" | "which" | "theme")
+    if matches!(cmd, "accounts" | "status" | "running" | "quota" | "groups" | "which" | "theme" | "autosubmit")
         || matches!(
             (cmd, sub_args.first().map(|s| s.as_str())),
             (
                 "kernels",
                 Some("shared" | "list" | "status" | "logs")
             ) | ("datasets", Some("list" | "metadata"))
-                | ("competitions", Some("list" | "submissions" | "leaderboard"))
+                | ("competitions", Some("list" | "submissions" | "leaderboard" | "autosubmit"))
                 | ("models", Some("list"))
         )
     {
@@ -130,6 +130,7 @@ async fn run() -> i32 {
             cmd_status(&api, &selected, as_json, cmd == "running", cmd == "quota").await
         }
         "groups" => cmd_groups(&api, &accounts, account_query.as_deref(), &sub_args, as_json).await,
+        "autosubmit" => cmd_autosubmit(&api, &accounts, account_query.as_deref(), &sub_args, as_json).await,
         "datasets" => match sub_args.first().map(|s| s.as_str()) {
             Some("share") => cmd_datasets_share(&api, &accounts, account_query.as_deref(), &sub_args[1..], false).await,
             Some("unshare") => cmd_datasets_share(&api, &accounts, account_query.as_deref(), &sub_args[1..], true).await,
@@ -160,6 +161,7 @@ async fn run() -> i32 {
             Some("leaderboard") => cmd_competitions_leaderboard(&api, &accounts, account_query.as_deref(), &sub_args[1..], as_json).await,
             Some("accelerators" | "accel") => cmd_competitions_accelerators(&api, &accounts, account_query.as_deref(), &sub_args[1..], as_json).await,
             Some("bridge") => cmd_competitions_bridge(&api, &accounts, account_query.as_deref(), &sub_args[1..]).await,
+            Some("autosubmit") => cmd_autosubmit(&api, &accounts, account_query.as_deref(), &sub_args[1..], as_json).await,
             _ => run_python_kaggle_passthrough(&accounts, account_query.as_deref(), &rest),
         },
         "models" => match sub_args.first().map(|s| s.as_str()) {
@@ -3518,6 +3520,920 @@ sys.exit(int(k_cli.main() or 0))
     }
 }
 
+fn parse_duration_secs(raw: &str) -> Result<u64, String> {
+    let s = raw.trim().to_lowercase();
+    if let Some(v) = s.strip_suffix('h') {
+        return v
+            .parse::<u64>()
+            .map(|n| n * 3600)
+            .map_err(|_| format!("Invalid duration '{raw}'"));
+    }
+    if let Some(v) = s.strip_suffix('m') {
+        return v
+            .parse::<u64>()
+            .map(|n| n * 60)
+            .map_err(|_| format!("Invalid duration '{raw}'"));
+    }
+    if let Some(v) = s.strip_suffix('s') {
+        return v
+            .parse::<u64>()
+            .map_err(|_| format!("Invalid duration '{raw}'"));
+    }
+    s.parse::<u64>()
+        .map_err(|_| format!("Invalid duration '{raw}' (use e.g. 30s, 15m, 2h)"))
+}
+
+fn autosubmit_state_path() -> PathBuf {
+    kaggle_core::config::config_dir().join("autosubmit-state.json")
+}
+
+fn load_autosubmit_state() -> HashMap<String, Value> {
+    let path = autosubmit_state_path();
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_autosubmit_state(state: &HashMap<String, Value>) {
+    let path = autosubmit_state_path();
+    if let Some(dir) = path.parent() {
+        let _ = fs::create_dir_all(dir);
+    }
+    if let Ok(s) = serde_json::to_string_pretty(state) {
+        let _ = fs::write(path, s);
+    }
+}
+
+fn sanitize_kaggle_slug_part(raw: &str, max_len: usize) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in raw.to_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+        if out.len() >= max_len {
+            break;
+        }
+    }
+    out.trim_matches('-').to_string()
+}
+
+fn pick_submission_file(files: &[Value], override_name: Option<&str>) -> Option<(String, String)> {
+    let extract = |f: &Value| -> Option<(String, String)> {
+        let name = f.get("fileName").and_then(|x| x.as_str())?.to_string();
+        let url = f.get("url").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        Some((name, url))
+    };
+
+    let list: Vec<(String, String)> = files.iter().filter_map(extract).collect();
+    if let Some(wanted) = override_name {
+        if let Some(found) = list
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(wanted) || n.ends_with(&format!("/{wanted}")))
+        {
+            return Some(found.clone());
+        }
+    }
+    for exact in ["submission.parquet", "submission.csv", "submission.zip"] {
+        if let Some(found) = list
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(exact) || n.ends_with(&format!("/{exact}")))
+        {
+            return Some(found.clone());
+        }
+    }
+    if let Some(found) = list.iter().find(|(n, _)| {
+        let low = n.to_lowercase();
+        low.contains("submission")
+            && (low.ends_with(".parquet") || low.ends_with(".csv") || low.ends_with(".zip") || low.ends_with(".json"))
+    }) {
+        return Some(found.clone());
+    }
+    let data_files: Vec<(String, String)> = list
+        .into_iter()
+        .filter(|(n, _)| {
+            let low = n.to_lowercase();
+            low.ends_with(".parquet") || low.ends_with(".csv")
+        })
+        .collect();
+    if data_files.len() == 1 {
+        return Some(data_files[0].clone());
+    }
+    None
+}
+
+async fn detect_higher_is_better(
+    api: &KaggleApiClient,
+    auth: &AuthKind,
+    comp: &str,
+    metric_hint: Option<&str>,
+    direction_override: &str,
+) -> bool {
+    match direction_override {
+        "higher" | "max" | "desc" => return true,
+        "lower" | "min" | "asc" => return false,
+        _ => {}
+    }
+    if let Ok(lb) = api.list_leaderboard(auth, comp, 20).await {
+        if let Some(arr) = lb.get("submissions").and_then(|x| x.as_array()) {
+            let scores: Vec<f64> = arr
+                .iter()
+                .filter_map(|s| {
+                    s.get("score")
+                        .and_then(|v| v.as_str().and_then(|t| t.trim().parse::<f64>().ok()).or_else(|| v.as_f64()))
+                })
+                .filter(|x| x.is_finite())
+                .collect();
+            if scores.len() >= 2 {
+                let first = scores[0];
+                let last = *scores.last().unwrap();
+                if (first - last).abs() > 1e-12 {
+                    return first > last;
+                }
+            }
+        }
+    }
+    if let Some(m) = metric_hint {
+        let low = m.to_lowercase();
+        if ["error", "loss", "rmse", "rmsle", "mae", "mse", "logloss", "brier", "pinball"]
+            .iter()
+            .any(|k| low.contains(k))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_better_score(candidate: f64, current: Option<f64>, higher_is_better: bool, min_delta: f64) -> bool {
+    let Some(cur) = current else {
+        return true;
+    };
+    if higher_is_better {
+        candidate > cur + min_delta
+    } else {
+        candidate < cur - min_delta
+    }
+}
+
+async fn cmd_autosubmit(
+    api: &KaggleApiClient,
+    accounts: &[EnrichedAccount],
+    account_query: Option<&str>,
+    args: &[String],
+    as_json: bool,
+) -> i32 {
+    if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
+        println!(
+            "Usage:\n  \
+               kag [-a <acc>] autosubmit -c <comp> [-c <comp2> ...] [options]\n  \
+               kag [-a <acc>] autosubmit --all-entered [options]\n  \
+               kag [-a <acc>] competitions autosubmit -c <comp> [options]\n\n\
+             Automatically scans public notebooks on competitions the selected account has entered.\n\
+             If a public notebook has a strictly better public LB score than the account's current best\n\
+             submission, clones it to the account, runs it, waits for completion, and submits the output.\n\n\
+             Options:\n  \
+               -c, --competition <slug>   Competition slug (repeatable or comma-separated)\n  \
+               --all-entered              Scan all competitions the selected account has entered\n  \
+               --watch <duration>         Keep scanning in a loop (e.g. 15m, 30m, 1h)\n  \
+               --min-delta <float>        Minimum score improvement over owner's best (default: 1e-6)\n  \
+               --direction <auto|higher|lower>  Metric direction (default: auto from leaderboard)\n  \
+               --submission-file <name>   Expected output filename (default: auto-detect)\n  \
+               --max-wait <duration>      Max wait for cloned kernel to finish (default: 9h)\n  \
+               --force-unentered          Allow scanning competitions not in account's entered list\n  \
+               --no-submit                Clone & run better kernel without submitting\n  \
+               --dry-run                  Scan & report only; do not clone, run, or submit\n  \
+               --json                     Output structured JSON (one-shot / dry-run)"
+        );
+        return 0;
+    }
+
+    let mut requested_comps: Vec<String> = Vec::new();
+    let mut all_entered = false;
+    let mut watch_secs: Option<u64> = None;
+    let mut min_delta: f64 = 1e-6;
+    let mut direction = "auto".to_string();
+    let mut submission_file: Option<String> = None;
+    let mut max_wait_secs: u64 = 9 * 3600;
+    let mut force_unentered = false;
+    let mut no_submit = false;
+    let mut dry_run = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-c" | "--competition" if i + 1 < args.len() => {
+                for part in args[i + 1].split(',') {
+                    let s = clean_comp_slug(part);
+                    if !s.is_empty() && !requested_comps.contains(&s) {
+                        requested_comps.push(s);
+                    }
+                }
+                i += 2;
+            }
+            "--all-entered" => {
+                all_entered = true;
+                i += 1;
+            }
+            "--watch" if i + 1 < args.len() => {
+                match parse_duration_secs(&args[i + 1]) {
+                    Ok(secs) if secs >= 30 => watch_secs = Some(secs),
+                    Ok(_) => return die("--watch interval must be at least 30s."),
+                    Err(e) => return die(&e),
+                }
+                i += 2;
+            }
+            "--min-delta" if i + 1 < args.len() => {
+                min_delta = args[i + 1].parse::<f64>().unwrap_or(1e-6);
+                i += 2;
+            }
+            "--direction" if i + 1 < args.len() => {
+                direction = args[i + 1].to_lowercase();
+                i += 2;
+            }
+            "--submission-file" if i + 1 < args.len() => {
+                submission_file = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--max-wait" if i + 1 < args.len() => {
+                match parse_duration_secs(&args[i + 1]) {
+                    Ok(secs) => max_wait_secs = secs,
+                    Err(e) => return die(&e),
+                }
+                i += 2;
+            }
+            "--force-unentered" => {
+                force_unentered = true;
+                i += 1;
+            }
+            "--no-submit" => {
+                no_submit = true;
+                i += 1;
+            }
+            "--dry-run" => {
+                dry_run = true;
+                i += 1;
+            }
+            other if !other.starts_with('-') => {
+                let s = clean_comp_slug(other);
+                if !s.is_empty() && !requested_comps.contains(&s) {
+                    requested_comps.push(s);
+                }
+                i += 1;
+            }
+            other => return die(&format!("Unknown option: {other}")),
+        }
+    }
+
+    if requested_comps.is_empty() && !all_entered {
+        return die("Specify at least one competition with -c <slug> or pass --all-entered.");
+    }
+
+    let acc = match resolve_account(accounts, account_query) {
+        Ok(a) => a,
+        Err(e) => return die(&e),
+    };
+    let auth = match require_auth(acc) {
+        Ok(a) => a,
+        Err(e) => return die(&e),
+    };
+
+    let ts = || Utc::now().format("%H:%M:%S").to_string();
+
+    loop {
+        // 1. Fetch competitions this account is entered in
+        let mut entered_map: HashMap<String, (Option<i64>, Option<String>)> = HashMap::new();
+        match api.list_entered_competitions(auth, 50).await {
+            Ok(v) => {
+                if let Some(arr) = v.get("competitions").and_then(|x| x.as_array()) {
+                    for c in arr {
+                        let ref_url = c.get("ref").and_then(|x| x.as_str()).unwrap_or("");
+                        let slug = clean_comp_slug(ref_url);
+                        if slug.is_empty() {
+                            continue;
+                        }
+                        let cid = c.get("id").and_then(|x| x.as_i64());
+                        let metric = c
+                            .get("evaluationMetric")
+                            .and_then(|x| x.as_str())
+                            .map(|s| s.to_string());
+                        entered_map.insert(slug, (cid, metric));
+                    }
+                }
+            }
+            Err(e) => {
+                if all_entered {
+                    return die(&format!("Failed to list entered competitions: {e}"));
+                }
+                if !as_json {
+                    eprintln!("[{}] Warning: could not verify entered competitions ({e})", ts());
+                }
+            }
+        }
+
+        let target_comps: Vec<String> = if all_entered {
+            let mut keys: Vec<String> = entered_map.keys().cloned().collect();
+            keys.sort();
+            keys
+        } else {
+            let mut filtered = Vec::new();
+            for comp in &requested_comps {
+                if !entered_map.is_empty() && !entered_map.contains_key(comp) && !force_unentered {
+                    if !as_json {
+                        println!(
+                            "[{}] [{}] Skipped: account '{}' has not entered this competition (pass --force-unentered to override).",
+                            ts(),
+                            comp,
+                            acc.username
+                        );
+                    }
+                    continue;
+                }
+                filtered.push(comp.clone());
+            }
+            filtered
+        };
+
+        let mut state = load_autosubmit_state();
+        let mut report: Vec<Value> = Vec::new();
+
+        for comp in &target_comps {
+            let (comp_id_hint, metric_hint) = entered_map
+                .get(comp)
+                .cloned()
+                .unwrap_or((None, None));
+            let higher_is_better = detect_higher_is_better(
+                api,
+                auth,
+                comp,
+                metric_hint.as_deref(),
+                &direction,
+            )
+            .await;
+
+            // 2. Owner's current best public score on this competition
+            let mut owner_best: Option<f64> = None;
+            if let Ok(subs_val) = api.list_submissions(auth, comp).await {
+                if let Some(arr) = subs_val.get("submissions").and_then(|x| x.as_array()) {
+                    for s in arr {
+                        let status = s
+                            .get("status")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("")
+                            .to_uppercase();
+                        let has_err = s
+                            .get("errorDescription")
+                            .and_then(|x| x.as_str())
+                            .map(|e| !e.trim().is_empty())
+                            .unwrap_or(false);
+                        if status != "COMPLETE" || has_err {
+                            continue;
+                        }
+                        let score_opt = s.get("publicScore").and_then(|v| {
+                            v.as_f64()
+                                .or_else(|| v.as_str().and_then(|t| t.trim().parse::<f64>().ok()))
+                        });
+                        if let Some(sc) = score_opt.filter(|x| x.is_finite()) {
+                            owner_best = Some(match owner_best {
+                                None => sc,
+                                Some(cur) => {
+                                    if higher_is_better {
+                                        cur.max(sc)
+                                    } else {
+                                        cur.min(sc)
+                                    }
+                                }
+                            });
+                        }
+                    }
+                }
+            }
+
+            // 3. Scan public scored kernels
+            let public_kernels = match api
+                .list_public_scored_kernels(comp, comp_id_hint, higher_is_better, 25)
+                .await
+            {
+                Ok(list) => list,
+                Err(e) => {
+                    if !as_json {
+                        eprintln!("[{}] [{}] Failed to scan public kernels: {e}", ts(), comp);
+                    }
+                    report.push(json!({
+                        "competition": comp,
+                        "account": acc.username,
+                        "error": e,
+                    }));
+                    continue;
+                }
+            };
+
+            let best_candidate = public_kernels
+                .iter()
+                .filter(|k| {
+                    let owner = k.kernel_ref.split('/').next().unwrap_or("");
+                    !owner.eq_ignore_ascii_case(&acc.username)
+                })
+                .filter(|k| k.has_linked_submission || k.has_data_output_files)
+                .filter(|k| {
+                    let state_key = format!(
+                        "{}::{}::{}::{}",
+                        acc.username.to_lowercase(),
+                        comp,
+                        k.kernel_ref.to_lowercase(),
+                        k.script_version_id.unwrap_or(0)
+                    );
+                    !state.contains_key(&state_key)
+                })
+                .find(|k| is_better_score(k.best_public_score, owner_best, higher_is_better, min_delta));
+
+            let top_public = public_kernels.first();
+            let dir_label = if higher_is_better { "higher" } else { "lower" };
+
+            let Some(cand) = best_candidate else {
+                if !as_json {
+                    println!(
+                        "[{}] [{}] No better public kernel (dir={}, owner_best={}, top_public={}).",
+                        ts(),
+                        comp,
+                        dir_label,
+                        owner_best
+                            .map(|x| format!("{x:.5}"))
+                            .unwrap_or_else(|| "none".to_string()),
+                        top_public
+                            .map(|k| format!("{:.5} ({})", k.best_public_score, k.kernel_ref))
+                            .unwrap_or_else(|| "none".to_string()),
+                    );
+                }
+                report.push(json!({
+                    "competition": comp,
+                    "account": acc.username,
+                    "direction": dir_label,
+                    "owner_best": owner_best,
+                    "top_public": top_public.map(|k| json!({
+                        "ref": k.kernel_ref,
+                        "score": k.best_public_score,
+                        "title": k.title,
+                    })),
+                    "action": "none",
+                }));
+                continue;
+            };
+
+            if !as_json {
+                println!(
+                    "[{}] [{}] Found better public kernel: {} (score={:.5} vs owner_best={}, dir={})",
+                    ts(),
+                    comp,
+                    cand.kernel_ref,
+                    cand.best_public_score,
+                    owner_best
+                        .map(|x| format!("{x:.5}"))
+                        .unwrap_or_else(|| "none".to_string()),
+                    dir_label
+                );
+            }
+
+            if dry_run {
+                report.push(json!({
+                    "competition": comp,
+                    "account": acc.username,
+                    "direction": dir_label,
+                    "owner_best": owner_best,
+                    "candidate": {
+                        "ref": cand.kernel_ref,
+                        "title": cand.title,
+                        "score": cand.best_public_score,
+                        "script_version_id": cand.script_version_id,
+                        "has_linked_submission": cand.has_linked_submission,
+                        "is_gpu_enabled": cand.is_gpu_enabled,
+                    },
+                    "action": "would_clone_run_submit",
+                }));
+                continue;
+            }
+
+            // Check daily submission limit before burning GPU quota
+            if !no_submit {
+                if let Ok(lim) = api.get_submission_limits(auth, comp).await {
+                    let allowed = lim
+                        .get("numAllowedNow")
+                        .and_then(|x| x.as_i64())
+                        .unwrap_or(1);
+                    if allowed <= 0 {
+                        if !as_json {
+                            println!(
+                                "[{}] [{}] Daily submission limit reached (numAllowedNow=0); skipping for now.",
+                                ts(),
+                                comp
+                            );
+                        }
+                        report.push(json!({
+                            "competition": comp,
+                            "account": acc.username,
+                            "candidate": cand.kernel_ref,
+                            "action": "skipped_submission_limit",
+                        }));
+                        continue;
+                    }
+                }
+            }
+
+            // 4. Fetch source & metadata of the winning public kernel
+            let Some((pub_owner, pub_slug)) = cand.kernel_ref.split_once('/') else {
+                continue;
+            };
+            let det = match api.get_kernel(auth, pub_owner, pub_slug).await {
+                Ok(v) => v,
+                Err(e) => {
+                    if !as_json {
+                        eprintln!("[{}] [{}] Failed to fetch kernel {}: {e}", ts(), comp, cand.kernel_ref);
+                    }
+                    continue;
+                }
+            };
+            let meta = det.get("metadata").cloned().unwrap_or_else(|| json!({}));
+            let blob = det.get("blob").cloned().unwrap_or_else(|| json!({}));
+            let raw_source = blob
+                .get("source")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            if raw_source.is_empty() {
+                if !as_json {
+                    eprintln!("[{}] [{}] Empty source for {}; skipping.", ts(), comp, cand.kernel_ref);
+                }
+                continue;
+            }
+            let kernel_type = blob
+                .get("kernelType")
+                .or_else(|| meta.get("kernelType"))
+                .and_then(|x| x.as_str())
+                .unwrap_or("notebook");
+            let language = blob
+                .get("language")
+                .or_else(|| meta.get("language"))
+                .and_then(|x| x.as_str())
+                .unwrap_or("python");
+            let source = if kernel_type.eq_ignore_ascii_case("notebook") {
+                normalize_notebook_json(&raw_source).unwrap_or(raw_source)
+            } else {
+                raw_source
+            };
+
+            let comp_short = sanitize_kaggle_slug_part(comp, 16);
+            let src_short = sanitize_kaggle_slug_part(pub_slug, 24);
+            let dest_slug = format!("auto-{comp_short}-{src_short}");
+            let dest_ref = format!("{}/{dest_slug}", acc.username);
+            let dest_title = format!(
+                "Auto {} ({:.4})",
+                cand.title.chars().take(36).collect::<String>(),
+                cand.best_public_score
+            );
+
+            let mut comp_sources: Vec<String> = meta
+                .get("competitionDataSources")
+                .and_then(|x| x.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(clean_comp_slug))
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !comp_sources.iter().any(|c| c == comp) {
+                comp_sources.push(comp.clone());
+            }
+
+            let ds_sources = meta
+                .get("datasetDataSources")
+                .cloned()
+                .unwrap_or_else(|| json!([]));
+            let k_sources = meta
+                .get("kernelDataSources")
+                .cloned()
+                .unwrap_or_else(|| json!([]));
+            let m_sources = meta
+                .get("modelDataSources")
+                .cloned()
+                .unwrap_or_else(|| json!([]));
+
+            let mut payload = json!({
+                "slug": dest_ref,
+                "newTitle": dest_title,
+                "text": source,
+                "language": language,
+                "kernelType": kernel_type,
+                "isPrivate": true,
+                "enableGpu": meta.get("enableGpu").and_then(|x| x.as_bool()).unwrap_or(cand.is_gpu_enabled),
+                "enableTpu": meta.get("enableTpu").and_then(|x| x.as_bool()).unwrap_or(false),
+                "enableInternet": meta.get("enableInternet").and_then(|x| x.as_bool()).unwrap_or(false),
+                "datasetDataSources": ds_sources,
+                "competitionDataSources": comp_sources,
+                "kernelDataSources": k_sources,
+                "modelDataSources": m_sources,
+                "categoryIds": [],
+            });
+            if let Some(shape) = meta
+                .get("machineShape")
+                .and_then(|x| x.as_str())
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
+            {
+                payload["machineShape"] = json!(shape);
+            }
+            if let Some(docker) = meta
+                .get("dockerImage")
+                .and_then(|x| x.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                payload["dockerImage"] = json!(docker);
+            }
+
+            if !as_json {
+                println!("[{}] [{}] Cloning {} -> {} and starting run...", ts(), comp, cand.kernel_ref, dest_ref);
+            }
+            let save_resp = match api.save_kernel(auth, payload).await {
+                Ok(v) => v,
+                Err(e) => {
+                    if !as_json {
+                        eprintln!("[{}] [{}] Failed to push cloned kernel {dest_ref}: {e}", ts(), comp);
+                    }
+                    report.push(json!({
+                        "competition": comp,
+                        "candidate": cand.kernel_ref,
+                        "dest_ref": dest_ref,
+                        "error": e,
+                    }));
+                    continue;
+                }
+            };
+            if let Some(err) = save_resp
+                .get("error")
+                .and_then(|x| x.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                if !as_json {
+                    eprintln!("[{}] [{}] Push error for {dest_ref}: {err}", ts(), comp);
+                }
+                report.push(json!({
+                    "competition": comp,
+                    "candidate": cand.kernel_ref,
+                    "dest_ref": dest_ref,
+                    "error": err,
+                }));
+                continue;
+            }
+            let version_number = save_resp
+                .get("versionNumber")
+                .and_then(|x| x.as_i64())
+                .unwrap_or(1);
+
+            // 5. Wait for cloned kernel run to finish
+            if !as_json {
+                println!("[{}] [{}] Pushed {dest_ref} v{version_number}; waiting for completion...", ts(), comp);
+            }
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            let deadline = Instant::now() + Duration::from_secs(max_wait_secs);
+            let mut last_status = String::new();
+            let mut final_status = "TIMEOUT".to_string();
+            while Instant::now() < deadline {
+                if let Ok(st) = api.get_kernel_status(auth, &acc.username, &dest_slug).await {
+                    let cur = st
+                        .get("status")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("UNKNOWN")
+                        .to_uppercase();
+                    if cur != last_status {
+                        if !as_json {
+                            println!("[{}] [{}] {dest_ref} status: {cur}", ts(), comp);
+                        }
+                        last_status = cur.clone();
+                    }
+                    if matches!(
+                        cur.as_str(),
+                        "COMPLETE" | "ERROR" | "CANCELLED" | "CANCEL_ACKNOWLEDGED"
+                    ) {
+                        final_status = cur;
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_secs(15)).await;
+            }
+
+            let state_key = format!(
+                "{}::{}::{}::{}",
+                acc.username.to_lowercase(),
+                comp,
+                cand.kernel_ref.to_lowercase(),
+                cand.script_version_id.unwrap_or(0)
+            );
+
+            if final_status != "COMPLETE" {
+                if !as_json {
+                    eprintln!("[{}] [{}] Cloned kernel {dest_ref} ended with status {final_status}; skipping submission.", ts(), comp);
+                }
+                state.insert(
+                    state_key,
+                    json!({
+                        "status": final_status,
+                        "dest_ref": dest_ref,
+                        "score": cand.best_public_score,
+                        "updated_at": Utc::now().to_rfc3339(),
+                    }),
+                );
+                save_autosubmit_state(&state);
+                report.push(json!({
+                    "competition": comp,
+                    "candidate": cand.kernel_ref,
+                    "dest_ref": dest_ref,
+                    "run_status": final_status,
+                    "submitted": false,
+                }));
+                continue;
+            }
+
+            if no_submit {
+                state.insert(
+                    state_key,
+                    json!({
+                        "status": "COMPLETE_NO_SUBMIT",
+                        "dest_ref": dest_ref,
+                        "score": cand.best_public_score,
+                        "updated_at": Utc::now().to_rfc3339(),
+                    }),
+                );
+                save_autosubmit_state(&state);
+                report.push(json!({
+                    "competition": comp,
+                    "candidate": cand.kernel_ref,
+                    "dest_ref": dest_ref,
+                    "run_status": "COMPLETE",
+                    "submitted": false,
+                }));
+                continue;
+            }
+
+            // 6. Inspect output files and submit
+            let out_val = api.list_kernel_output(auth, &acc.username, &dest_slug).await;
+            let empty_files = vec![];
+            let files = out_val
+                .as_ref()
+                .ok()
+                .and_then(|v| v.get("files"))
+                .and_then(|x| x.as_array())
+                .unwrap_or(&empty_files);
+
+            let Some((sub_file, sub_url)) = pick_submission_file(files, submission_file.as_deref()) else {
+                if !as_json {
+                    eprintln!(
+                        "[{}] [{}] Kernel {dest_ref} finished COMPLETE, but no submission file found in output.",
+                        ts(),
+                        comp
+                    );
+                }
+                report.push(json!({
+                    "competition": comp,
+                    "candidate": cand.kernel_ref,
+                    "dest_ref": dest_ref,
+                    "run_status": "COMPLETE",
+                    "submitted": false,
+                    "error": "No submission file found in kernel output",
+                }));
+                continue;
+            };
+
+            let desc = format!(
+                "Auto-submitted via kag from {} (public LB {:.5})",
+                cand.kernel_ref, cand.best_public_score
+            );
+            if !as_json {
+                println!(
+                    "[{}] [{}] Submitting {dest_ref} v{version_number} ({sub_file})...",
+                    ts(),
+                    comp
+                );
+            }
+
+            let mut submitted_ok = false;
+            let mut submit_msg = String::new();
+            match api
+                .create_code_submission(
+                    auth,
+                    comp,
+                    &acc.username,
+                    &dest_slug,
+                    version_number,
+                    &sub_file,
+                    &desc,
+                )
+                .await
+            {
+                Ok(resp) => {
+                    submitted_ok = true;
+                    submit_msg = resp
+                        .get("message")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("Code submission accepted")
+                        .to_string();
+                }
+                Err(code_err) => {
+                    // Fallback for regular (non-code) competitions: download output file & submit via file upload
+                    if !sub_url.is_empty() {
+                        let tmp_dir = kaggle_core::config::config_dir()
+                            .join("autosubmit-tmp")
+                            .join(comp);
+                        let local_file = tmp_dir.join(
+                            Path::new(&sub_file)
+                                .file_name()
+                                .unwrap_or_else(|| std::ffi::OsStr::new("submission.csv")),
+                        );
+                        if api.download_url_to_file(auth, &sub_url, &local_file).await.is_ok() {
+                            let pass_args = vec![
+                                "competitions".to_string(),
+                                "submit".to_string(),
+                                "-c".to_string(),
+                                comp.clone(),
+                                "-f".to_string(),
+                                local_file.to_string_lossy().to_string(),
+                                "-m".to_string(),
+                                desc.clone(),
+                            ];
+                            let rc = run_python_kaggle_passthrough(accounts, Some(&acc.username), &pass_args);
+                            let _ = fs::remove_file(&local_file);
+                            if rc == 0 {
+                                submitted_ok = true;
+                                submit_msg = format!("Submitted file {sub_file} via upload fallback");
+                            } else {
+                                submit_msg = format!("Code submit failed ({code_err}); file submit exit {rc}");
+                            }
+                        } else {
+                            submit_msg = format!("Code submit failed ({code_err}); output download failed");
+                        }
+                    } else {
+                        submit_msg = code_err;
+                    }
+                }
+            }
+
+            if !as_json {
+                if submitted_ok {
+                    println!("[{}] [{}] SUCCESS: {submit_msg}", ts(), comp);
+                } else {
+                    eprintln!("[{}] [{}] Submission failed: {submit_msg}", ts(), comp);
+                }
+            }
+
+            state.insert(
+                state_key,
+                json!({
+                    "status": if submitted_ok { "SUBMITTED" } else { "SUBMIT_FAILED" },
+                    "dest_ref": dest_ref,
+                    "version": version_number,
+                    "file": sub_file,
+                    "score": cand.best_public_score,
+                    "message": submit_msg,
+                    "updated_at": Utc::now().to_rfc3339(),
+                }),
+            );
+            save_autosubmit_state(&state);
+
+            report.push(json!({
+                "competition": comp,
+                "account": acc.username,
+                "candidate": cand.kernel_ref,
+                "candidate_score": cand.best_public_score,
+                "owner_best": owner_best,
+                "dest_ref": dest_ref,
+                "version": version_number,
+                "file": sub_file,
+                "submitted": submitted_ok,
+                "message": submit_msg,
+            }));
+        }
+
+        if as_json && watch_secs.is_none() {
+            println!("{}", serde_json::to_string_pretty(&report).unwrap());
+        }
+
+        match watch_secs {
+            Some(secs) => {
+                if !as_json {
+                    println!("[{}] Sleeping {}s before next scan...", ts(), secs);
+                }
+                tokio::time::sleep(Duration::from_secs(secs)).await;
+            }
+            None => break,
+        }
+    }
+
+    0
+}
+
 fn print_help() {
     let accounts_count = load_accounts().len();
     println!(
@@ -3544,6 +4460,7 @@ Notebooks & Datasets (Native Rust + Headless Studio):\n  \
   kag [-a <acc>] kernels push [-p <dir>] [-c <comp>] [--data-competition <c2>] [--accelerator auto] [--auto-delete 5m|after-finish]\n  \
   kag competitions accelerators <comp> [--json]  Detect competition-exclusive accelerators\n  \
   kag competitions bridge <comp> [--rebuild]     Copy competition data to CPU notebook output\n  \
+  kag [-a <acc>] autosubmit -c <comp> [--watch 30m] [--dry-run]  Auto-clone, run & submit better public kernels\n  \
   kag [-a <acc>] kernels list|status|logs|pull|output ...\n\n\
 Full Kaggle CLI Pass-Through:\n  \
   kag [-a <acc>] competitions|datasets|kernels|models|files|benchmarks ...\n\n\

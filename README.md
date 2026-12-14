@@ -85,6 +85,11 @@ kag kernels cancel --queued --all-accounts       # отменить только
 # Удаление ноутбука (с сохранением логов и output)
 kag kernels delete owner/my-notebook --save-dir ./saved_run
 
+# Автосканирование паблик-кернелов и автосабмит (без участия агента)
+# Ищет публичные ноутбуки лучше текущего скора аккаунта, копирует, ранит и сабмитит
+kag -a 1 autosubmit -c name-that-llm --watch 30m
+kag -a 1 autosubmit --all-entered --dry-run
+
 # Переключение тем на лету
 kag theme monitor obsidian
 kag theme studio light

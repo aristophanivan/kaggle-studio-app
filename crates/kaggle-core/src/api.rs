@@ -2,7 +2,7 @@ use crate::config::{AuthKind, EnrichedAccount};
 use crate::models::{
     is_standard_accelerator, parse_iso8601, parse_seconds, short_accelerator_label,
     AcceleratorQuota, AccountSnapshot, ActiveKernel, CompetitionAcceleratorInfo,
-    KernelSessionStatus, QuotaSnapshot,
+    KernelSessionStatus, PublicScoredKernel, QuotaSnapshot,
 };
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
@@ -657,6 +657,211 @@ impl KaggleApiClient {
         }
         self.post_json(auth, &format!("{COMP_BASE}/ListCompetitions"), body)
             .await
+    }
+
+    pub async fn list_entered_competitions(&self, auth: &AuthKind, page_size: u32) -> Result<Value, String> {
+        self.post_json(
+            auth,
+            &format!("{COMP_BASE}/ListCompetitions"),
+            json!({
+                "group": "COMPETITION_LIST_TAB_ENTERED",
+                "pageSize": page_size,
+            }),
+        )
+        .await
+    }
+
+    pub async fn get_submission_limits(&self, auth: &AuthKind, competition: &str) -> Result<Value, String> {
+        self.post_json(
+            auth,
+            &format!("{COMP_BASE}/GetSubmissionLimits"),
+            json!({ "competitionName": competition }),
+        )
+        .await
+    }
+
+    pub async fn create_code_submission(
+        &self,
+        auth: &AuthKind,
+        competition: &str,
+        kernel_owner: &str,
+        kernel_slug: &str,
+        kernel_version: i64,
+        file_name: &str,
+        description: &str,
+    ) -> Result<Value, String> {
+        let url = format!(
+            "https://www.kaggle.com/api/v1/competitions/submissions/submit-notebook/{competition}"
+        );
+        self.post_json(
+            auth,
+            &url,
+            json!({
+                "competitionName": competition,
+                "kernelOwner": kernel_owner,
+                "kernelSlug": kernel_slug,
+                "kernelVersion": kernel_version,
+                "fileName": file_name,
+                "submissionDescription": description,
+            }),
+        )
+        .await
+    }
+
+    /// Fetch public kernels for a competition with their exact `bestPublicScore` via
+    /// Kaggle's public web `ListKernels` RPC (no browser or login required).
+    pub async fn list_public_scored_kernels(
+        &self,
+        competition_slug: &str,
+        competition_id_hint: Option<i64>,
+        higher_is_better: bool,
+        page_size: u32,
+    ) -> Result<Vec<PublicScoredKernel>, String> {
+        let page_url = format!("https://www.kaggle.com/competitions/{competition_slug}/code");
+        let init_resp = self
+            .http
+            .get(&page_url)
+            .header("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)")
+            .send()
+            .await
+            .map_err(|e| format!("Failed to reach Kaggle competition page: {e}"))?;
+
+        let mut cookies: Vec<String> = Vec::new();
+        let mut xsrf = String::new();
+        for val in init_resp.headers().get_all(reqwest::header::SET_COOKIE) {
+            if let Ok(s) = val.to_str() {
+                if let Some(kv) = s.split(';').next() {
+                    let kv = kv.trim();
+                    if !kv.is_empty() {
+                        cookies.push(kv.to_string());
+                        if let Some(tok) = kv.strip_prefix("XSRF-TOKEN=") {
+                            xsrf = tok.to_string();
+                        }
+                    }
+                }
+            }
+        }
+        let html = init_resp.text().await.unwrap_or_default();
+        if xsrf.is_empty() {
+            return Err("Could not obtain XSRF-TOKEN from Kaggle web page.".to_string());
+        }
+
+        let comp_id = competition_id_hint.or_else(|| {
+            let needle = "\"competitionId\":";
+            let pos = html.find(needle)?;
+            let rest = &html[pos + needle.len()..];
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            digits.parse::<i64>().ok()
+        });
+        let Some(cid) = comp_id else {
+            return Err(format!(
+                "Could not determine numeric competitionId for '{competition_slug}'."
+            ));
+        };
+
+        let sort_by = if higher_is_better {
+            "SCORE_DESCENDING"
+        } else {
+            "SCORE_ASCENDING"
+        };
+        let body = json!({
+            "kernelFilterCriteria": {
+                "listRequest": {
+                    "competitionId": cid,
+                    "sortBy": sort_by,
+                    "pageSize": page_size,
+                }
+            }
+        });
+
+        let cookie_header = cookies.join("; ");
+        let resp = self
+            .http
+            .post("https://www.kaggle.com/api/i/kernels.KernelsService/ListKernels")
+            .header("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)")
+            .header("Content-Type", "application/json")
+            .header("Cookie", cookie_header)
+            .header("x-xsrf-token", xsrf)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| format!("ListKernels web RPC failed: {e}"))?;
+
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(format!(
+                "ListKernels web RPC HTTP {}: {}",
+                status.as_u16(),
+                text.chars().take(240).collect::<String>()
+            ));
+        }
+        let val: Value = serde_json::from_str(&text)
+            .map_err(|e| format!("Invalid ListKernels JSON: {e}"))?;
+
+        let mut out = Vec::new();
+        if let Some(arr) = val.get("kernels").and_then(|x| x.as_array()) {
+            for item in arr {
+                let score = item
+                    .get("bestPublicScore")
+                    .and_then(|v| {
+                        v.as_f64()
+                            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+                    });
+                let Some(best_public_score) = score else {
+                    continue;
+                };
+                if !best_public_score.is_finite() {
+                    continue;
+                }
+                let raw_url = item
+                    .get("scriptUrl")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("");
+                let kernel_ref = raw_url
+                    .trim_start_matches('/')
+                    .strip_prefix("code/")
+                    .unwrap_or(raw_url.trim_start_matches('/'))
+                    .to_string();
+                if !kernel_ref.contains('/') {
+                    continue;
+                }
+                let title = item
+                    .get("title")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let script_version_id = item.get("scriptVersionId").and_then(|x| x.as_i64());
+                let has_linked_submission = item
+                    .get("hasLinkedSubmission")
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(false);
+                let has_data_output_files = item
+                    .get("hasDataOutputFiles")
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(false);
+                let is_gpu_enabled = item
+                    .get("isGpuEnabled")
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(false);
+                let total_votes = item
+                    .get("totalVotes")
+                    .and_then(|x| x.as_i64())
+                    .unwrap_or(0);
+
+                out.push(PublicScoredKernel {
+                    kernel_ref,
+                    title,
+                    best_public_score,
+                    script_version_id,
+                    has_linked_submission,
+                    has_data_output_files,
+                    is_gpu_enabled,
+                    total_votes,
+                });
+            }
+        }
+        Ok(out)
     }
 
     pub async fn list_submissions(&self, auth: &AuthKind, competition: &str) -> Result<Value, String> {
