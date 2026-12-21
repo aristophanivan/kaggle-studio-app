@@ -4437,7 +4437,7 @@ async fn cmd_autosubmit(
 fn print_help() {
     let accounts_count = load_accounts().len();
     println!(
-        "kag (Rust v1.1, {accounts_count} accounts) — Multi-account Kaggle CLI tied to Kaggle Studio\n\n\
+        "kag (Rust v1.2, {accounts_count} accounts) — Multi-account Kaggle CLI tied to Kaggle Studio\n\n\
 Monitoring & App:\n  \
   kag status [--json]                  Quotas & running kernels across all accounts\n  \
   kag running [--json]                 Currently running/queued kernels\n  \
