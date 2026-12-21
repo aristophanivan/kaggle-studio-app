@@ -70,27 +70,36 @@ pub trait WorkspaceObserver {
 }
 
 thread_local! {
-    static ACTIVE_SESSIONS: RefCell<HashMap<usize, AccountWebSession>> = RefCell::new(HashMap::new());
-    static WORKSPACE_CB: RefCell<Option<RcBlock<()>>> = RefCell::new(None);
-    static SESSION_NOTIFY: RefCell<Option<Box<dyn Fn(&str)>>> = RefCell::new(None);
+    static SESSION_NOTIFY: RefCell<Option<Box<dyn Fn(&str, &str)>>> = RefCell::new(None);
     static DOWNLOAD_NOTIFY: RefCell<Option<Box<dyn Fn(PathBuf)>>> = RefCell::new(None);
+    static NEW_TAB_NOTIFY: RefCell<Option<Box<dyn Fn(&str, &str)>>> = RefCell::new(None);
     static POPUP_WINDOWS: RefCell<Vec<(usize, Retained<NSWindow>, Retained<WKWebView>)>> = RefCell::new(Vec::new());
     static DOWNLOAD_DESTS: RefCell<HashMap<usize, PathBuf>> = RefCell::new(HashMap::new());
 }
 
-pub fn set_workspace_callbacks<F1, F2>(on_session: F1, on_download: F2)
+pub fn set_workspace_callbacks<F1, F2, F3>(on_session: F1, on_download: F2, on_open_tab: F3)
 where
-    F1: Fn(&str) + 'static,
+    F1: Fn(&str, &str) + 'static,
     F2: Fn(PathBuf) + 'static,
+    F3: Fn(&str, &str) + 'static,
 {
     SESSION_NOTIFY.with(|c| *c.borrow_mut() = Some(Box::new(on_session)));
     DOWNLOAD_NOTIFY.with(|c| *c.borrow_mut() = Some(Box::new(on_download)));
+    NEW_TAB_NOTIFY.with(|c| *c.borrow_mut() = Some(Box::new(on_open_tab)));
 }
 
-fn notify_session_changed(account_path: &str) {
+fn notify_session_changed(account_path: &str, tab_id: &str) {
     SESSION_NOTIFY.with(|c| {
         if let Some(cb) = c.borrow().as_ref() {
-            cb(account_path);
+            cb(account_path, tab_id);
+        }
+    });
+}
+
+fn notify_new_tab(account_path: &str, url: &str) {
+    NEW_TAB_NOTIFY.with(|c| {
+        if let Some(cb) = c.borrow().as_ref() {
+            cb(account_path, url);
         }
     });
 }
@@ -190,6 +199,22 @@ define_class!(
         fn did_fail_prov(&self, web_view: &WKWebView, _nav: Option<&WKNavigation>, _err: &NSError) {
             self.sync_props(web_view, false);
         }
+
+        #[unsafe(method(webViewWebContentProcessDidTerminate:))]
+        fn web_content_process_did_terminate(&self, web_view: &WKWebView) {
+            // macOS can terminate idle WKWebView content processes after sleep; reload automatically.
+            let url_opt = unsafe { web_view.URL() };
+            if url_opt.is_some() {
+                unsafe {
+                    let _ = web_view.reload();
+                }
+            } else if let Some(url) = NSURL::URLWithString(&NSString::from_str("https://www.kaggle.com/code")) {
+                let req = NSURLRequest::requestWithURL(&url);
+                unsafe {
+                    let _ = web_view.loadRequest(&req);
+                }
+            }
+        }
     }
 
     unsafe impl WKUIDelegate for SessionDelegate {
@@ -257,9 +282,11 @@ define_class!(
             }
 
             if !url_str.is_empty() {
-                unsafe {
-                    let _ = web_view.loadRequest(&req);
-                }
+                let acct_path = self.ivars().borrow().account_path.clone();
+                let u = url_str.clone();
+                run_on_main(move || {
+                    notify_new_tab(&acct_path, &u);
+                });
             }
             std::ptr::null_mut()
         }
@@ -423,17 +450,17 @@ define_class!(
 #[derive(Default)]
 struct DelegateState {
     account_path: String,
+    tab_id: String,
     label: String,
-    profile_uuid: Uuid,
     snapshot: SessionSnapshot,
 }
 
 impl SessionDelegate {
-    fn new(mtm: MainThreadMarker, account: &AccountConfig) -> Retained<Self> {
+    fn new(mtm: MainThreadMarker, account: &AccountConfig, tab_id: &str) -> Retained<Self> {
         let state = DelegateState {
             account_path: account.path.clone(),
+            tab_id: tab_id.to_string(),
             label: account.label.clone(),
-            profile_uuid: account.profile_uuid(),
             snapshot: SessionSnapshot::default(),
         };
         let obj: Retained<Self> = unsafe { msg_send![mtm.alloc::<Self>(), init] };
@@ -455,7 +482,7 @@ impl SessionDelegate {
         let can_back = unsafe { web_view.canGoBack() };
         let can_fwd = unsafe { web_view.canGoForward() };
 
-        let account_path = {
+        let (account_path, tab_id) = {
             let mut st = self.ivars().borrow_mut();
             st.snapshot.current_url = url_str;
             st.snapshot.page_title = title_str;
@@ -463,9 +490,9 @@ impl SessionDelegate {
             st.snapshot.estimated_progress = progress;
             st.snapshot.can_go_back = can_back;
             st.snapshot.can_go_forward = can_fwd;
-            st.account_path.clone()
+            (st.account_path.clone(), st.tab_id.clone())
         };
-        notify_session_changed(&account_path);
+        notify_session_changed(&account_path, &tab_id);
     }
 
     fn refresh_login_state(&self, web_view: &WKWebView) {
@@ -534,7 +561,8 @@ impl SessionDelegate {
                             }
                         }
                         if changed {
-                            notify_session_changed(&path_clone);
+                            let tab_id = del_clone.ivars().borrow().tab_id.clone();
+                            notify_session_changed(&path_clone, &tab_id);
                         }
                     });
                     unsafe {
@@ -552,13 +580,14 @@ impl SessionDelegate {
 #[derive(Clone)]
 pub struct AccountWebSession {
     pub account: AccountConfig,
+    pub tab_id: String,
     pub web_view: Retained<WKWebView>,
     delegate: Retained<SessionDelegate>,
     has_loaded: bool,
 }
 
 impl AccountWebSession {
-    pub fn new(mtm: MainThreadMarker, account: AccountConfig) -> Self {
+    pub fn new(mtm: MainThreadMarker, account: AccountConfig, tab_id: String) -> Self {
         let uuid = account.profile_uuid();
         ProfileCookieVault::ensure(mtm, uuid);
 
@@ -584,7 +613,7 @@ impl AccountWebSession {
             wv.setAllowsBackForwardNavigationGestures(true);
             let _: () = msg_send![&*wv, setValue: &*no_num, forKey: &*NSString::from_str("drawsBackground")];
         }
-        let delegate = SessionDelegate::new(mtm, &account);
+        let delegate = SessionDelegate::new(mtm, &account, &tab_id);
         unsafe {
             wv.setNavigationDelegate(Some(ProtocolObject::from_ref(&*delegate)));
             wv.setUIDelegate(Some(ProtocolObject::from_ref(&*delegate)));
@@ -592,10 +621,20 @@ impl AccountWebSession {
 
         Self {
             account,
+            tab_id,
             web_view: wv,
             delegate,
             has_loaded: false,
         }
+    }
+
+    pub fn teardown(&self) {
+        unsafe {
+            self.web_view.stopLoading();
+            self.web_view.setNavigationDelegate(None);
+            self.web_view.setUIDelegate(None);
+        }
+        self.web_view.removeFromSuperview();
     }
 
     pub fn snapshot(&self) -> SessionSnapshot {
@@ -603,7 +642,12 @@ impl AccountWebSession {
     }
 
     pub fn ensure_initial_load(&mut self, mtm: MainThreadMarker) {
-        if self.has_loaded {
+        let cur_url = unsafe { self.web_view.URL() }
+            .and_then(|u| unsafe { u.absoluteString() })
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        let is_loading = unsafe { self.web_view.isLoading() };
+        if self.has_loaded && (is_loading || (!cur_url.is_empty() && cur_url != "about:blank")) {
             return;
         }
         self.load_url(mtm, "https://www.kaggle.com/code");
@@ -765,12 +809,42 @@ define_class!(
 struct OffscreenLoader {
     web_view: Retained<WKWebView>,
     delegate: Retained<OffscreenNavDelegate>,
-    profile_uuid: Uuid,
+    last_used: std::time::Instant,
 }
 
 thread_local! {
     static OFFSCREEN_HOST: RefCell<Option<Retained<NSWindow>>> = RefCell::new(None);
     static OFFSCREEN_LOADERS: RefCell<HashMap<String, OffscreenLoader>> = RefCell::new(HashMap::new());
+}
+
+pub fn reap_idle_offscreen_loaders(max_idle_secs: u64) {
+    let cutoff = std::time::Duration::from_secs(max_idle_secs);
+    let now = std::time::Instant::now();
+    let is_empty = OFFSCREEN_LOADERS.with(|map| {
+        let mut m = map.borrow_mut();
+        let stale: Vec<String> = m
+            .iter()
+            .filter(|(_, l)| now.duration_since(l.last_used) >= cutoff)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in stale {
+            if let Some(loader) = m.remove(&key) {
+                unsafe {
+                    loader.web_view.stopLoading();
+                    loader.web_view.setNavigationDelegate(None);
+                }
+                loader.web_view.removeFromSuperview();
+            }
+        }
+        m.is_empty()
+    });
+    if is_empty {
+        OFFSCREEN_HOST.with(|cell| {
+            if let Some(w) = cell.borrow_mut().take() {
+                w.orderOut(None);
+            }
+        });
+    }
 }
 
 fn ensure_offscreen_loader(mtm: MainThreadMarker, account: &AccountConfig) -> Retained<WKWebView> {
@@ -803,7 +877,8 @@ fn ensure_offscreen_loader(mtm: MainThreadMarker, account: &AccountConfig) -> Re
 
     let wv = OFFSCREEN_LOADERS.with(|map| {
         let mut m = map.borrow_mut();
-        if let Some(loader) = m.get(&account.path) {
+        if let Some(loader) = m.get_mut(&account.path) {
+            loader.last_used = std::time::Instant::now();
             return loader.web_view.clone();
         }
         let uuid = account.profile_uuid();
@@ -834,7 +909,7 @@ fn ensure_offscreen_loader(mtm: MainThreadMarker, account: &AccountConfig) -> Re
             OffscreenLoader {
                 web_view: wv.clone(),
                 delegate: del,
-                profile_uuid: uuid,
+                last_used: std::time::Instant::now(),
             },
         );
         wv
@@ -1233,9 +1308,10 @@ async fn ensure_kaggle_origin_offscreen(account: AccountConfig) -> Result<usize,
         let acc_path = account.path.clone();
         run_on_main(move || {
             let ptr = OFFSCREEN_LOADERS.with(|map| {
-                map.borrow()
-                    .get(&acc_path)
-                    .map(|loader| Retained::as_ptr(&loader.web_view) as usize)
+                map.borrow_mut().get_mut(&acc_path).map(|loader| {
+                    loader.last_used = std::time::Instant::now();
+                    Retained::as_ptr(&loader.web_view) as usize
+                })
             });
             let _ = tx.send(ptr);
         });

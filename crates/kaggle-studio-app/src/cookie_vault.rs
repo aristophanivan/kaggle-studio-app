@@ -172,26 +172,49 @@ impl ProfileCookieVault {
             });
 
             let http_store = unsafe { store_clone.httpCookieStore() };
-            for item in saved {
-                let key = format!("{}|{}|{}", item.domain, item.path, item.name);
-                if existing_keys.contains(&key) {
-                    continue;
-                }
-                if let Some(cookie) = build_ns_cookie(&item) {
-                    unsafe {
-                        http_store.setCookie_completionHandler(&cookie, None);
+            let to_restore: Vec<Retained<NSHTTPCookie>> = saved
+                .into_iter()
+                .filter(|item| {
+                    let key = format!("{}|{}|{}", item.domain, item.path, item.name);
+                    !existing_keys.contains(&key)
+                })
+                .filter_map(|item| build_ns_cookie(&item))
+                .collect();
+
+            if to_restore.is_empty() {
+                VAULTS.with(|map| {
+                    if let Some(v) = map.borrow_mut().get_mut(&profile_uuid) {
+                        v.is_restoring = false;
                     }
+                });
+                if let Some(cb) = then_cell.borrow_mut().take() {
+                    cb();
                 }
+                return;
             }
 
-            VAULTS.with(|map| {
-                if let Some(v) = map.borrow_mut().get_mut(&profile_uuid) {
-                    v.is_restoring = false;
+            let remaining = std::rc::Rc::new(std::cell::Cell::new(to_restore.len()));
+            let then_rc = std::rc::Rc::new(RefCell::new(then_cell.borrow_mut().take()));
+            for cookie in to_restore {
+                let rem_c = remaining.clone();
+                let then_c = then_rc.clone();
+                let done_block = RcBlock::new(move || {
+                    let left = rem_c.get().saturating_sub(1);
+                    rem_c.set(left);
+                    if left == 0 {
+                        VAULTS.with(|map| {
+                            if let Some(v) = map.borrow_mut().get_mut(&profile_uuid) {
+                                v.is_restoring = false;
+                            }
+                        });
+                        if let Some(cb) = then_c.borrow_mut().take() {
+                            cb();
+                        }
+                    }
+                });
+                unsafe {
+                    http_store.setCookie_completionHandler(&cookie, Some(&done_block));
                 }
-            });
-
-            if let Some(cb) = then_cell.borrow_mut().take() {
-                cb();
             }
         });
 

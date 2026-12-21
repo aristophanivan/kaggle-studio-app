@@ -147,8 +147,17 @@ pub fn sf_image(name: &str, size: f64, tint: Option<Rgba>) -> Option<Retained<NS
 
 // --- Callback Registry for Native AppKit Buttons/Menu Items ---
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CallbackScope {
+    Persistent,
+    Monitor,
+    Studio,
+}
+
 thread_local! {
     static ACTION_CALLBACKS: RefCell<HashMap<u64, Rc<RefCell<Box<dyn FnMut()>>>>> = RefCell::new(HashMap::new());
+    static SCOPED_TAGS: RefCell<HashMap<CallbackScope, Vec<u64>>> = RefCell::new(HashMap::new());
+    static CURRENT_SCOPE: std::cell::Cell<CallbackScope> = const { std::cell::Cell::new(CallbackScope::Persistent) };
 }
 static NEXT_TAG: AtomicU64 = AtomicU64::new(1);
 
@@ -194,16 +203,40 @@ impl ActionDispatcher {
     }
 }
 
-pub fn clear_action_callbacks() {
-    // Note: only clear ephemeral view callbacks if tracked by group;
-    // for simplicity we retain menu/persistent callbacks or clear view-scoped tags.
+pub fn clear_callback_scope(scope: CallbackScope) {
+    if scope == CallbackScope::Persistent {
+        return;
+    }
+    let tags = SCOPED_TAGS.with(|m| m.borrow_mut().remove(&scope).unwrap_or_default());
+    if !tags.is_empty() {
+        ACTION_CALLBACKS.with(|map| {
+            let mut m = map.borrow_mut();
+            for t in tags {
+                m.remove(&t);
+            }
+        });
+    }
+}
+
+pub fn with_callback_scope<R, F: FnOnce() -> R>(scope: CallbackScope, f: F) -> R {
+    clear_callback_scope(scope);
+    let prev = CURRENT_SCOPE.with(|c| c.replace(scope));
+    let res = f();
+    CURRENT_SCOPE.with(|c| c.set(prev));
+    res
 }
 
 pub fn register_callback<F: FnMut() + 'static>(cb: F) -> isize {
     let id = NEXT_TAG.fetch_add(1, Ordering::Relaxed);
+    let scope = CURRENT_SCOPE.with(|c| c.get());
     ACTION_CALLBACKS.with(|map| {
         map.borrow_mut().insert(id, Rc::new(RefCell::new(Box::new(cb))));
     });
+    if scope != CallbackScope::Persistent {
+        SCOPED_TAGS.with(|m| {
+            m.borrow_mut().entry(scope).or_default().push(id);
+        });
+    }
     id as isize
 }
 

@@ -1,15 +1,16 @@
 use crate::objc_helpers::{
     make_flat_button, make_label, ns_color, register_callback, set_bg, set_label_align_right,
-    sf_image, style_box, ActionDispatcher, DraggableCardView, FlippedView,
+    sf_image, style_box, with_callback_scope, ActionDispatcher, CallbackScope, DraggableCardView,
+    FlippedView,
 };
 use crate::web_workspace::AccountWebSession;
 use chrono::{DateTime, Utc};
-use kaggle_core::config::AccountConfig;
+use kaggle_core::config::{AccountConfig, ProfileTabsState};
 use kaggle_core::models::{format_elapsed, format_hours_minutes, AcceleratorQuota, AccountSnapshot};
 use kaggle_core::theme::{Rgba, StudioTheme, ThemePalette};
 use objc2::rc::Retained;
 use objc2::sel;
-use objc2::{MainThreadMarker};
+use objc2::MainThreadMarker;
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
     NSAutoresizingMaskOptions, NSBackingStoreType, NSImageView, NSMenu, NSMenuItem, NSScreen,
@@ -17,16 +18,19 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 
 const SIDEBAR_WIDTH: f64 = 248.0;
 const TOPBAR_HEIGHT: f64 = 42.0;
+const TABBAR_HEIGHT: f64 = 32.0;
 
 #[derive(Clone)]
 pub struct StudioActions {
     pub on_select_account: Rc<dyn Fn(String, Option<String>)>,
+    pub on_select_tab: Rc<dyn Fn(String)>,
+    pub on_new_tab: Rc<dyn Fn()>,
+    pub on_close_tab: Rc<dyn Fn(String)>,
     pub on_add_account: Rc<dyn Fn()>,
     pub on_remove_account: Rc<dyn Fn(AccountConfig)>,
     pub on_reorder_accounts: Rc<dyn Fn(usize, usize)>,
@@ -49,6 +53,7 @@ pub struct StudioWindowController {
     sidebar_view: Retained<FlippedView>,
     main_view: Retained<FlippedView>,
     topbar_view: Retained<FlippedView>,
+    tabbar_view: Retained<FlippedView>,
     web_host_view: Retained<FlippedView>,
     progress_bar: Retained<FlippedView>,
     pub theme: StudioTheme,
@@ -131,26 +136,30 @@ impl StudioWindowController {
             mtm,
             NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(main.bounds().size.width, TOPBAR_HEIGHT)),
         );
-        unsafe {
-            topbar.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
-        }
+        topbar.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
 
+        let tabbar = FlippedView::new(
+            mtm,
+            NSRect::new(NSPoint::new(0.0, TOPBAR_HEIGHT), NSSize::new(main.bounds().size.width, TABBAR_HEIGHT)),
+        );
+        tabbar.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+
+        let top_total = TOPBAR_HEIGHT + TABBAR_HEIGHT;
         let web_host = FlippedView::new(
             mtm,
             NSRect::new(
-                NSPoint::new(0.0, TOPBAR_HEIGHT + 1.0),
-                NSSize::new(main.bounds().size.width, main.bounds().size.height - TOPBAR_HEIGHT - 1.0),
+                NSPoint::new(0.0, top_total),
+                NSSize::new(main.bounds().size.width, main.bounds().size.height - top_total),
             ),
         );
-        unsafe {
-            web_host.setAutoresizingMask(
-                NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
-            );
-        }
+        web_host.setAutoresizingMask(
+            NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
+        );
 
-        let progress = FlippedView::new(mtm, NSRect::new(NSPoint::new(0.0, TOPBAR_HEIGHT + 1.0), NSSize::new(0.0, 2.0)));
+        let progress = FlippedView::new(mtm, NSRect::new(NSPoint::new(0.0, top_total), NSSize::new(0.0, 2.0)));
 
         main.addSubview(&topbar);
+        main.addSubview(&tabbar);
         main.addSubview(&web_host);
         main.addSubview(&progress);
         root.addSubview(&sidebar);
@@ -164,6 +173,7 @@ impl StudioWindowController {
             sidebar_view: sidebar,
             main_view: main,
             topbar_view: topbar,
+            tabbar_view: tabbar,
             web_host_view: web_host,
             progress_bar: progress,
             theme: initial_theme,
@@ -198,7 +208,15 @@ impl StudioWindowController {
         set_bg(&self.sidebar_view, pal.sidebar);
         set_bg(&self.main_view, pal.canvas);
         set_bg(&self.topbar_view, pal.canvas);
+        set_bg(&self.tabbar_view, pal.sidebar);
         set_bg(&self.web_host_view, pal.canvas);
+    }
+
+    pub fn detach_webview(&self) {
+        let subs = self.web_host_view.subviews();
+        for i in (0..subs.count()).rev() {
+            subs.objectAtIndex(i).removeFromSuperview();
+        }
     }
 
     pub fn tick_timers(&self) {
@@ -230,7 +248,19 @@ impl StudioWindowController {
     pub fn render(
         &self,
         mtm: MainThreadMarker,
-        sessions: &HashMap<String, AccountWebSession>,
+        active_session: Option<&AccountWebSession>,
+        tabs_state: Option<&ProfileTabsState>,
+    ) {
+        with_callback_scope(CallbackScope::Studio, || {
+            self.render_inner(mtm, active_session, tabs_state);
+        });
+    }
+
+    fn render_inner(
+        &self,
+        mtm: MainThreadMarker,
+        active_session: Option<&AccountWebSession>,
+        tabs_state: Option<&ProfileTabsState>,
     ) {
         let pal = self.theme.palette();
         self.apply_theme_chrome();
@@ -256,17 +286,20 @@ impl StudioWindowController {
         let main_w = self.main_view.bounds().size.width;
         let main_h = self.main_view.bounds().size.height;
         self.topbar_view.setFrame(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(main_w, TOPBAR_HEIGHT)));
-
-        let active_session = sessions.get(&self.selected_path);
         self.render_topbar(mtm, &pal, main_w, active_session);
 
-        // Web host below topbar + optional sign-in banner
-        let mut content_y = TOPBAR_HEIGHT + 1.0;
+        self.tabbar_view.setFrame(NSRect::new(
+            NSPoint::new(0.0, TOPBAR_HEIGHT),
+            NSSize::new(main_w, TABBAR_HEIGHT),
+        ));
+        self.render_tabbar(mtm, &pal, main_w, tabs_state);
+
+        // Web host below topbar + tabbar + optional sign-in banner
+        let mut content_y = TOPBAR_HEIGHT + TABBAR_HEIGHT;
         if let Some(sess) = active_session {
             let snap = sess.snapshot();
             if snap.is_web_signed_in == Some(false) && !snap.current_url.contains("/account/login") {
                 let banner_h = 32.0;
-                // Add banner right inside main_view or clear previous non-webhost overlays
                 self.render_signin_banner(mtm, &pal, main_w, content_y, banner_h, sess);
                 content_y += banner_h + 1.0;
             } else {
@@ -292,19 +325,153 @@ impl StudioWindowController {
                 self.progress_bar.setHidden(true);
             }
         } else {
+            self.detach_webview();
             self.progress_bar.setHidden(true);
         }
+    }
+
+    fn render_tabbar(
+        &self,
+        mtm: MainThreadMarker,
+        pal: &ThemePalette,
+        main_w: f64,
+        tabs_state: Option<&ProfileTabsState>,
+    ) {
+        let subs = self.tabbar_view.subviews();
+        for i in (0..subs.count()).rev() {
+            subs.objectAtIndex(i).removeFromSuperview();
+        }
+        set_bg(&self.tabbar_view, pal.sidebar);
+
+        let bottom_border = FlippedView::new(
+            mtm,
+            NSRect::new(NSPoint::new(0.0, TABBAR_HEIGHT - 1.0), NSSize::new(main_w, 1.0)),
+        );
+        set_bg(&bottom_border, pal.border);
+        self.tabbar_view.addSubview(&bottom_border);
+
+        let Some(state) = tabs_state else {
+            return;
+        };
+
+        let plus_w = 26.0;
+        let pad_x = 8.0;
+        let gap = 4.0;
+        let avail_w = (main_w - pad_x * 2.0 - plus_w - gap).max(120.0);
+        let count = state.tabs.len().max(1);
+        let tab_w = ((avail_w - gap * (count.saturating_sub(1) as f64)) / (count as f64)).clamp(84.0, 210.0);
+
+        let mut x = pad_x;
+        for tab in &state.tabs {
+            if x + 60.0 > main_w - plus_w - pad_x {
+                break;
+            }
+            let is_active = tab.id == state.active_tab_id;
+            let pill = FlippedView::new(
+                mtm,
+                NSRect::new(NSPoint::new(x, 4.0), NSSize::new(tab_w, TABBAR_HEIGHT - 8.0)),
+            );
+            style_box(
+                &pill,
+                if is_active { pal.card_active } else { pal.card },
+                6.0,
+                Some((
+                    if is_active {
+                        Rgba { a: 0.55, ..pal.accent }
+                    } else {
+                        pal.border
+                    },
+                    1.0,
+                )),
+            );
+
+            // Title text (strip trailing " | Kaggle" for cleaner tab labels)
+            let raw_title = tab.title.trim();
+            let clean_title = raw_title
+                .strip_suffix(" | Kaggle")
+                .or_else(|| raw_title.strip_suffix(" - Kaggle"))
+                .unwrap_or(raw_title);
+            let display_title = if clean_title.is_empty() { "Kaggle" } else { clean_title };
+
+            let close_w = 18.0;
+            let title_w = (tab_w - close_w - 14.0).max(32.0);
+            let lbl = make_label(
+                mtm,
+                display_title,
+                11.0,
+                if is_active { "semibold" } else { "regular" },
+                if is_active { pal.text_primary } else { pal.text_secondary },
+                false,
+            );
+            lbl.setFrame(NSRect::new(NSPoint::new(8.0, 4.0), NSSize::new(title_w, 15.0)));
+            pill.addSubview(&lbl);
+
+            // Click overlay for selecting tab
+            let tid_sel = tab.id.clone();
+            let cb_sel = self.actions.on_select_tab.clone();
+            let sel_btn = make_flat_button(
+                mtm,
+                NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(tab_w - close_w - 4.0, TABBAR_HEIGHT - 8.0)),
+                "",
+                move || cb_sel(tid_sel.clone()),
+            );
+            sel_btn.setToolTip(Some(&NSString::from_str(&format!("{display_title}\n{}", tab.url))));
+            pill.addSubview(&sel_btn);
+
+            // Close button (×)
+            let tid_close = tab.id.clone();
+            let cb_close = self.actions.on_close_tab.clone();
+            let close_btn = make_flat_button(
+                mtm,
+                NSRect::new(NSPoint::new(tab_w - close_w - 3.0, 3.0), NSSize::new(close_w, 18.0)),
+                "",
+                move || cb_close(tid_close.clone()),
+            );
+            if let Some(img) = sf_image("xmark", 8.5, Some(pal.text_muted)) {
+                close_btn.setImage(Some(&img));
+                close_btn.setImagePosition(objc2_app_kit::NSCellImagePosition::ImageOnly);
+            }
+            close_btn.setContentTintColor(Some(&ns_color(pal.text_muted)));
+            close_btn.setToolTip(Some(&NSString::from_str("Close Tab (⌘W)")));
+            pill.addSubview(&close_btn);
+
+            self.tabbar_view.addSubview(&pill);
+            x += tab_w + gap;
+        }
+
+        // New tab (+) button
+        let plus_box = FlippedView::new(
+            mtm,
+            NSRect::new(NSPoint::new(x, 5.0), NSSize::new(22.0, 22.0)),
+        );
+        style_box(&plus_box, pal.pill, 5.0, None);
+        let cb_new = self.actions.on_new_tab.clone();
+        let plus_btn = make_flat_button(
+            mtm,
+            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(22.0, 22.0)),
+            "",
+            move || cb_new(),
+        );
+        if let Some(img) = sf_image("plus", 10.5, Some(pal.text_secondary)) {
+            plus_btn.setImage(Some(&img));
+            plus_btn.setImagePosition(objc2_app_kit::NSCellImagePosition::ImageOnly);
+        }
+        plus_btn.setContentTintColor(Some(&ns_color(pal.text_secondary)));
+        plus_btn.setToolTip(Some(&NSString::from_str("New Tab (⌘T)")));
+        plus_box.addSubview(&plus_btn);
+        self.tabbar_view.addSubview(&plus_box);
     }
 
     fn remove_signin_banner(&self) {
         let subs = self.main_view.subviews();
         let p_top = &**self.topbar_view as *const NSView;
+        let p_tab = &**self.tabbar_view as *const NSView;
         let p_web = &**self.web_host_view as *const NSView;
         let p_prog = &**self.progress_bar as *const NSView;
         for i in (0..subs.count()).rev() {
             let v = subs.objectAtIndex(i);
             let pv = &*v as *const NSView;
-            if pv != p_top && pv != p_web && pv != p_prog {
+            if pv != p_top && pv != p_tab && pv != p_web && pv != p_prog {
                 v.removeFromSuperview();
             }
         }

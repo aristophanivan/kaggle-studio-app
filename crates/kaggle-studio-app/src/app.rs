@@ -1,17 +1,21 @@
 use crate::objc_helpers::{register_callback, run_on_main, sf_image, ActionDispatcher};
 use crate::ui_monitor::{MonitorActions, MonitorPopoverController};
 use crate::ui_studio::{StudioActions, StudioWindowController};
-use crate::web_workspace::{set_workspace_callbacks, start_socket_server, AccountWebSession};
+use crate::web_workspace::{
+    reap_idle_offscreen_loaders, set_workspace_callbacks, start_socket_server, AccountWebSession,
+};
 use block2::RcBlock;
 use chrono::{DateTime, Utc};
 use kaggle_core::api::KaggleApiClient;
 use kaggle_core::config::{
-    add_account_file, launch_agent_path, load_accounts, load_enriched_accounts, load_settings,
-    remove_account_by_path, reorder_accounts as persist_reorder_accounts, save_settings,
-    studio_socket_path, AccountConfig,
+    add_account_file, delete_profile_tabs, launch_agent_path, load_accounts,
+    load_enriched_accounts, load_profile_tabs, load_settings, remove_account_by_path,
+    reorder_accounts as persist_reorder_accounts, save_profile_tabs, save_settings,
+    studio_socket_path, AccountConfig, ProfileTabsState, TabRecord,
 };
 use kaggle_core::models::AccountSnapshot;
 use kaggle_core::theme::{MonitorTheme, StudioTheme};
+use uuid::Uuid;
 use objc2::rc::{Allocated, Retained};
 use objc2::runtime::ProtocolObject;
 use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly};
@@ -56,7 +60,10 @@ pub struct AppState {
     monitor: Rc<RefCell<MonitorPopoverController>>,
     studio: Option<Rc<RefCell<StudioWindowController>>>,
     studio_delegate: Option<Retained<StudioWinDelegate>>,
-    sessions: HashMap<String, AccountWebSession>,
+    active_profile_path: Option<String>,
+    active_profile_uuid: Option<Uuid>,
+    active_tabs_state: Option<ProfileTabsState>,
+    active_tab_views: HashMap<String, AccountWebSession>,
     accounts: Vec<AccountConfig>,
     snapshots: Vec<AccountSnapshot>,
     is_refreshing: bool,
@@ -162,7 +169,10 @@ impl AppState {
             monitor,
             studio: None,
             studio_delegate: None,
-            sessions: HashMap::new(),
+            active_profile_path: None,
+            active_profile_uuid: None,
+            active_tabs_state: None,
+            active_tab_views: HashMap::new(),
             accounts,
             snapshots: Vec::new(),
             is_refreshing: false,
@@ -173,17 +183,25 @@ impl AppState {
 
         APP_STATE.with(|c| *c.borrow_mut() = Some(state.clone()));
 
-        // Wire WebWorkspace session & download notifications
+        // Wire WebWorkspace session, download, & new-tab notifications
         set_workspace_callbacks(
-            |acct_path| {
+            |acct_path, tab_id| {
                 let p = acct_path.to_string();
+                let t = tab_id.to_string();
                 run_on_main(move || {
-                    with_app(|st| st.on_web_session_changed(&p));
+                    with_app(|st| st.on_web_session_changed(&p, &t));
                 });
             },
             |dl_path| {
                 run_on_main(move || {
                     with_app(|st| st.on_download_finished(dl_path));
+                });
+            },
+            |acct_path, url| {
+                let p = acct_path.to_string();
+                let u = url.to_string();
+                run_on_main(move || {
+                    with_app(|st| st.on_open_new_tab_requested(&p, &u));
                 });
             },
         );
@@ -278,6 +296,9 @@ impl AppState {
                 studio.borrow().tick_timers();
             }
         }
+        if self.tick_counter % 30 == 0 {
+            reap_idle_offscreen_loaders(60);
+        }
         if self.tick_counter % 60 == 0 {
             self.trigger_refresh(true);
         }
@@ -336,15 +357,64 @@ impl AppState {
         );
 
         if let Some(studio) = &self.studio {
-            let mut sc = studio.borrow_mut();
-            sc.accounts = self.accounts.clone();
-            sc.snapshots = self.snapshots.clone();
-            sc.is_refreshing = self.is_refreshing;
-            sc.last_updated = self.last_updated;
-            if !sc.accounts.iter().any(|a| a.path == sc.selected_path) {
-                sc.selected_path = sc.accounts.first().map(|a| a.path.clone()).unwrap_or_default();
+            {
+                let mut sc = studio.borrow_mut();
+                sc.accounts = self.accounts.clone();
+                sc.snapshots = self.snapshots.clone();
+                sc.is_refreshing = self.is_refreshing;
+                sc.last_updated = self.last_updated;
+                if !sc.accounts.iter().any(|a| a.path == sc.selected_path) {
+                    sc.selected_path = sc.accounts.first().map(|a| a.path.clone()).unwrap_or_default();
+                }
             }
-            sc.render(self.mtm, &self.sessions);
+            if studio.borrow().window.isVisible() {
+                self.render_studio();
+            }
+        }
+    }
+
+    fn active_session(&self) -> Option<&AccountWebSession> {
+        let tid = self.active_tabs_state.as_ref()?.active_tab_id.as_str();
+        self.active_tab_views.get(tid)
+    }
+
+    fn render_studio(&self) {
+        if let Some(studio) = &self.studio {
+            studio.borrow().render(
+                self.mtm,
+                self.active_session(),
+                self.active_tabs_state.as_ref(),
+            );
+        }
+    }
+
+    fn persist_active_tabs(&mut self) {
+        let Some(uuid) = self.active_profile_uuid else {
+            return;
+        };
+        if let Some(ref mut state) = self.active_tabs_state {
+            for tab in &mut state.tabs {
+                if let Some(sess) = self.active_tab_views.get(&tab.id) {
+                    let snap = sess.snapshot();
+                    if !snap.current_url.is_empty() && snap.current_url != "about:blank" {
+                        tab.url = snap.current_url;
+                    }
+                    if !snap.page_title.is_empty() {
+                        tab.title = snap.page_title;
+                    }
+                }
+            }
+            let _ = save_profile_tabs(uuid, state);
+        }
+    }
+
+    fn teardown_all_active_tab_views(&mut self) {
+        self.persist_active_tabs();
+        if let Some(studio) = &self.studio {
+            studio.borrow().detach_webview();
+        }
+        for (_, sess) in self.active_tab_views.drain() {
+            sess.teardown();
         }
     }
 
@@ -357,6 +427,21 @@ impl AppState {
             on_select_account: Rc::new(|path, url| {
                 run_on_main(move || {
                     with_app(|st| st.select_studio_account(&path, url.as_deref()));
+                });
+            }),
+            on_select_tab: Rc::new(|tab_id| {
+                run_on_main(move || {
+                    with_app(|st| st.select_tab(&tab_id));
+                });
+            }),
+            on_new_tab: Rc::new(|| {
+                run_on_main(|| {
+                    with_app(|st| st.new_tab(None));
+                });
+            }),
+            on_close_tab: Rc::new(|tab_id| {
+                run_on_main(move || {
+                    with_app(|st| st.close_tab(&tab_id, false));
                 });
             }),
             on_add_account: Rc::new(|| {
@@ -452,7 +537,18 @@ impl AppState {
         if !target_path.is_empty() {
             self.select_studio_account(&target_path, url.as_deref());
         } else {
-            ctrl.borrow().render(self.mtm, &self.sessions);
+            self.render_studio();
+        }
+    }
+
+    fn ensure_tab_webview_loaded(&mut self, acct: &AccountConfig, tab_id: &str, url: &str) {
+        let mtm = self.mtm;
+        if !self.active_tab_views.contains_key(tab_id) {
+            let mut session = AccountWebSession::new(mtm, acct.clone(), tab_id.to_string());
+            session.load_url(mtm, url);
+            self.active_tab_views.insert(tab_id.to_string(), session);
+        } else if let Some(sess) = self.active_tab_views.get_mut(tab_id) {
+            sess.ensure_initial_load(mtm);
         }
     }
 
@@ -460,27 +556,191 @@ impl AppState {
         let Some(acct) = self.accounts.iter().find(|a| a.path == path).cloned() else {
             return;
         };
-        let mtm = self.mtm;
-        if !self.sessions.contains_key(path) {
-            let session = AccountWebSession::new(mtm, acct);
-            self.sessions.insert(path.to_string(), session);
+        let switching_profile = self.active_profile_path.as_deref() != Some(path);
+        if switching_profile {
+            // Persist previous profile's tabs to disk and destroy ALL its WKWebViews to free RAM!
+            self.teardown_all_active_tab_views();
+            let uuid = acct.profile_uuid();
+            let loaded_tabs = load_profile_tabs(uuid);
+            self.active_profile_path = Some(path.to_string());
+            self.active_profile_uuid = Some(uuid);
+            self.active_tabs_state = Some(loaded_tabs);
         }
-        if let Some(session) = self.sessions.get_mut(path) {
-            if let Some(u) = url {
-                session.load_url(mtm, u);
-            } else {
-                session.ensure_initial_load(mtm);
-            }
-        }
-        if let Some(studio) = &self.studio {
-            {
-                let mut sc = studio.borrow_mut();
-                sc.selected_path = path.to_string();
-                if let Some(s) = self.sessions.get(path) {
-                    sc.attach_webview(s);
+
+        // If a specific URL was requested (e.g. clicking a running kernel or `kag open`),
+        // focus matching tab or open a new tab for it.
+        if let Some(u) = url {
+            if let Some(ref mut state) = self.active_tabs_state {
+                if let Some(existing) = state.tabs.iter().find(|t| t.url == u).cloned() {
+                    state.active_tab_id = existing.id.clone();
+                } else if state.tabs.len() == 1
+                    && state.tabs[0].url == "https://www.kaggle.com/code"
+                    && !self.active_tab_views.contains_key(&state.tabs[0].id)
+                {
+                    state.tabs[0].url = u.to_string();
+                    state.active_tab_id = state.tabs[0].id.clone();
+                } else {
+                    let new_id = Uuid::new_v4().to_string();
+                    state.tabs.push(TabRecord {
+                        id: new_id.clone(),
+                        url: u.to_string(),
+                        title: "Kaggle".to_string(),
+                    });
+                    state.active_tab_id = new_id;
                 }
             }
-            studio.borrow().render(mtm, &self.sessions);
+        }
+
+        if let Some((active_id, active_url)) = self.active_tabs_state.as_ref().and_then(|st| {
+            st.tabs
+                .iter()
+                .find(|t| t.id == st.active_tab_id)
+                .map(|t| (t.id.clone(), t.url.clone()))
+        }) {
+            self.ensure_tab_webview_loaded(&acct, &active_id, &active_url);
+        }
+
+        self.persist_active_tabs();
+
+        if let Some(studio) = &self.studio {
+            studio.borrow_mut().selected_path = path.to_string();
+            self.render_studio();
+        }
+    }
+
+    fn select_tab(&mut self, tab_id: &str) {
+        let Some(acct_path) = self.active_profile_path.clone() else {
+            return;
+        };
+        let Some(acct) = self.accounts.iter().find(|a| a.path == acct_path).cloned() else {
+            return;
+        };
+        let target_url = {
+            let Some(ref mut state) = self.active_tabs_state else {
+                return;
+            };
+            let Some(found) = state.tabs.iter().find(|t| t.id == tab_id) else {
+                return;
+            };
+            state.active_tab_id = tab_id.to_string();
+            found.url.clone()
+        };
+        self.ensure_tab_webview_loaded(&acct, tab_id, &target_url);
+        self.persist_active_tabs();
+        self.render_studio();
+    }
+
+    fn new_tab(&mut self, url: Option<&str>) {
+        let Some(acct_path) = self.active_profile_path.clone() else {
+            return;
+        };
+        let Some(acct) = self.accounts.iter().find(|a| a.path == acct_path).cloned() else {
+            return;
+        };
+        let target_url = url.unwrap_or("https://www.kaggle.com/code").to_string();
+        let new_id = Uuid::new_v4().to_string();
+        if let Some(ref mut state) = self.active_tabs_state {
+            state.tabs.push(TabRecord {
+                id: new_id.clone(),
+                url: target_url.clone(),
+                title: "Kaggle".to_string(),
+            });
+            state.active_tab_id = new_id.clone();
+        } else {
+            self.active_tabs_state = Some(ProfileTabsState {
+                active_tab_id: new_id.clone(),
+                tabs: vec![TabRecord {
+                    id: new_id.clone(),
+                    url: target_url.clone(),
+                    title: "Kaggle".to_string(),
+                }],
+            });
+        }
+        self.ensure_tab_webview_loaded(&acct, &new_id, &target_url);
+        self.persist_active_tabs();
+        self.render_studio();
+    }
+
+    fn close_tab(&mut self, tab_id: &str, close_window_if_last: bool) {
+        let Some(acct_path) = self.active_profile_path.clone() else {
+            return;
+        };
+        let Some(acct) = self.accounts.iter().find(|a| a.path == acct_path).cloned() else {
+            return;
+        };
+        let should_close_window = {
+            let Some(ref mut state) = self.active_tabs_state else {
+                return;
+            };
+            if state.tabs.len() <= 1 && close_window_if_last {
+                true
+            } else {
+                if let Some(sess) = self.active_tab_views.remove(tab_id) {
+                    sess.teardown();
+                }
+                let removed_idx = state.tabs.iter().position(|t| t.id == tab_id);
+                state.tabs.retain(|t| t.id != tab_id);
+                if state.tabs.is_empty() {
+                    let fresh_id = Uuid::new_v4().to_string();
+                    state.tabs.push(TabRecord {
+                        id: fresh_id.clone(),
+                        url: "https://www.kaggle.com/code".to_string(),
+                        title: "Kaggle".to_string(),
+                    });
+                    state.active_tab_id = fresh_id;
+                } else if state.active_tab_id == tab_id {
+                    let next_idx = removed_idx.unwrap_or(0).min(state.tabs.len() - 1);
+                    state.active_tab_id = state.tabs[next_idx].id.clone();
+                }
+                false
+            }
+        };
+
+        if should_close_window {
+            if let Some(studio) = &self.studio {
+                let win = studio.borrow().window.clone();
+                win.performClose(None);
+            }
+            return;
+        }
+
+        if let Some((active_id, active_url)) = self.active_tabs_state.as_ref().and_then(|st| {
+            st.tabs
+                .iter()
+                .find(|t| t.id == st.active_tab_id)
+                .map(|t| (t.id.clone(), t.url.clone()))
+        }) {
+            self.ensure_tab_webview_loaded(&acct, &active_id, &active_url);
+        }
+        self.persist_active_tabs();
+        self.render_studio();
+    }
+
+    fn close_active_tab(&mut self) {
+        if let Some(tid) = self.active_tabs_state.as_ref().map(|s| s.active_tab_id.clone()) {
+            self.close_tab(&tid, true);
+        }
+    }
+
+    fn cycle_tab(&mut self, delta: isize) {
+        let next_id = {
+            let Some(st) = self.active_tabs_state.as_ref() else {
+                return;
+            };
+            if st.tabs.len() <= 1 {
+                return;
+            }
+            let cur = st.tabs.iter().position(|t| t.id == st.active_tab_id).unwrap_or(0) as isize;
+            let len = st.tabs.len() as isize;
+            let next = ((cur + delta) % len + len) % len;
+            st.tabs[next as usize].id.clone()
+        };
+        self.select_tab(&next_id);
+    }
+
+    fn on_open_new_tab_requested(&mut self, acct_path: &str, url: &str) {
+        if self.active_profile_path.as_deref() == Some(acct_path) {
+            self.new_tab(Some(url));
         }
     }
 
@@ -497,7 +757,7 @@ impl AppState {
                 let mut sc = studio.borrow_mut();
                 sc.sidebar_visible = !sc.sidebar_visible;
             }
-            studio.borrow().render(self.mtm, &self.sessions);
+            self.render_studio();
         }
     }
 
@@ -512,7 +772,7 @@ impl AppState {
         let _ = save_settings(&settings);
         if let Some(studio) = &self.studio {
             studio.borrow_mut().theme = next;
-            studio.borrow().render(self.mtm, &self.sessions);
+            self.render_studio();
         }
     }
 
@@ -541,14 +801,48 @@ impl AppState {
             .set_theme(self.mtm, &self.popover, settings.monitor_theme);
         if let Some(studio) = &self.studio {
             studio.borrow_mut().theme = settings.studio_theme;
-            studio.borrow().render(self.mtm, &self.sessions);
+            if studio.borrow().window.isVisible() {
+                self.render_studio();
+            }
         }
     }
 
-    fn on_web_session_changed(&self, acct_path: &str) {
-        let Some(studio) = &self.studio else { return };
-        if studio.borrow().selected_path == acct_path {
-            studio.borrow().render(self.mtm, &self.sessions);
+    fn on_web_session_changed(&mut self, acct_path: &str, tab_id: &str) {
+        if self.active_profile_path.as_deref() != Some(acct_path) {
+            return;
+        }
+        let mut metadata_changed = false;
+        if let (Some(sess), Some(ref mut state)) = (
+            self.active_tab_views.get(tab_id),
+            self.active_tabs_state.as_mut(),
+        ) {
+            let snap = sess.snapshot();
+            if let Some(tab) = state.tabs.iter_mut().find(|t| t.id == tab_id) {
+                if !snap.current_url.is_empty()
+                    && snap.current_url != "about:blank"
+                    && tab.url != snap.current_url
+                {
+                    tab.url = snap.current_url;
+                    metadata_changed = true;
+                }
+                if !snap.page_title.is_empty() && tab.title != snap.page_title {
+                    tab.title = snap.page_title;
+                    metadata_changed = true;
+                }
+            }
+        }
+        if metadata_changed {
+            if let (Some(uuid), Some(ref state)) = (self.active_profile_uuid, &self.active_tabs_state) {
+                let _ = save_profile_tabs(uuid, state);
+            }
+        }
+        let is_active_tab = self
+            .active_tabs_state
+            .as_ref()
+            .map(|s| s.active_tab_id == tab_id)
+            .unwrap_or(false);
+        if is_active_tab || metadata_changed {
+            self.render_studio();
         }
     }
 
@@ -560,21 +854,20 @@ impl AppState {
             .unwrap_or("download")
             .to_string();
         studio.borrow_mut().download_notice = Some((name, dl_path));
-        studio.borrow().render(self.mtm, &self.sessions);
+        self.render_studio();
     }
 
     fn with_active_session<F: FnOnce(&AccountWebSession)>(&self, f: F) {
-        let Some(studio) = &self.studio else { return };
-        let path = studio.borrow().selected_path.clone();
-        if let Some(s) = self.sessions.get(&path) {
+        if let Some(s) = self.active_session() {
             f(s);
         }
     }
 
     fn with_active_session_mut<F: FnOnce(&mut AccountWebSession)>(&mut self, f: F) {
-        let Some(studio) = &self.studio else { return };
-        let path = studio.borrow().selected_path.clone();
-        if let Some(s) = self.sessions.get_mut(&path) {
+        let Some(tid) = self.active_tabs_state.as_ref().map(|s| s.active_tab_id.clone()) else {
+            return;
+        };
+        if let Some(s) = self.active_tab_views.get_mut(&tid) {
             f(s);
         }
     }
@@ -643,7 +936,13 @@ impl AppState {
 
     fn remove_account(&mut self, acct: AccountConfig) {
         let _ = remove_account_by_path(&acct.path);
-        self.sessions.remove(&acct.path);
+        delete_profile_tabs(acct.profile_uuid());
+        if self.active_profile_path.as_deref() == Some(acct.path.as_str()) {
+            self.teardown_all_active_tab_views();
+            self.active_profile_path = None;
+            self.active_profile_uuid = None;
+            self.active_tabs_state = None;
+        }
         self.accounts = load_accounts();
         self.snapshots.retain(|s| s.path != acct.path);
         self.trigger_refresh(false);
@@ -709,15 +1008,20 @@ impl AppState {
         self.sync_views();
     }
 
-    fn on_window_closed(&self) {
+    fn on_window_closed(&mut self) {
+        // Persist active profile's tabs to disk and destroy ALL WKWebViews so background
+        // menu bar mode uses 0 WebKit.WebContent processes!
+        self.teardown_all_active_tab_views();
+        self.active_profile_path = None;
+        self.active_profile_uuid = None;
+        self.active_tabs_state = None;
+        crate::objc_helpers::clear_callback_scope(crate::objc_helpers::CallbackScope::Studio);
         let app = NSApplication::sharedApplication(self.mtm);
         app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
     }
 
     fn on_window_resized(&self) {
-        if let Some(studio) = &self.studio {
-            studio.borrow().render(self.mtm, &self.sessions);
-        }
+        self.render_studio();
     }
 
     fn handle_deep_link(&mut self, url_str: &str) {
@@ -808,6 +1112,7 @@ define_class!(
         #[unsafe(method(applicationWillTerminate:))]
         fn application_will_terminate(&self, _notification: &NSNotification) {
             if APP_STATE.with(|c| c.borrow().is_some()) {
+                with_app(|st| st.persist_active_tabs());
                 let sock = studio_socket_path();
                 let _ = std::fs::remove_file(sock);
             }
@@ -915,6 +1220,19 @@ fn setup_main_menu(mtm: MainThreadMarker) {
     // View & Navigation Menu
     let view_item = NSMenuItem::new(mtm);
     let view_menu = NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str("View"));
+    add_std_item(mtm, &view_menu, "New Tab", sel!(handleAction:), "t", 0, Some(Box::new(|| {
+        with_app(|st| st.new_tab(None));
+    })));
+    add_std_item(mtm, &view_menu, "Close Tab", sel!(handleAction:), "w", 0, Some(Box::new(|| {
+        with_app(|st| st.close_active_tab());
+    })));
+    add_std_item(mtm, &view_menu, "Previous Tab", sel!(handleAction:), "{", 0, Some(Box::new(|| {
+        with_app(|st| st.cycle_tab(-1));
+    })));
+    add_std_item(mtm, &view_menu, "Next Tab", sel!(handleAction:), "}", 0, Some(Box::new(|| {
+        with_app(|st| st.cycle_tab(1));
+    })));
+    view_menu.addItem(&NSMenuItem::separatorItem(mtm));
     add_std_item(mtm, &view_menu, "Toggle Sidebar", sel!(handleAction:), "b", 0, Some(Box::new(|| {
         with_app(|st| st.toggle_studio_sidebar());
     })));
@@ -950,13 +1268,6 @@ fn setup_main_menu(mtm: MainThreadMarker) {
     let win_item = NSMenuItem::new(mtm);
     let win_menu = NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str("Window"));
     unsafe {
-        let close_it = NSMenuItem::initWithTitle_action_keyEquivalent(
-            mtm.alloc(),
-            &NSString::from_str("Close Window"),
-            Some(sel!(performClose:)),
-            &NSString::from_str("w"),
-        );
-        win_menu.addItem(&close_it);
         let min_it = NSMenuItem::initWithTitle_action_keyEquivalent(
             mtm.alloc(),
             &NSString::from_str("Minimize"),

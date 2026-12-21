@@ -429,3 +429,70 @@ pub fn resolve_owner_account<'a>(
     }
     resolve_account(accounts, None)
 }
+
+// --- Per-Profile Persistent Browser Tabs (saved on disk, unloaded from RAM on switch) ---
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TabRecord {
+    pub id: String,
+    pub url: String,
+    pub title: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProfileTabsState {
+    pub active_tab_id: String,
+    pub tabs: Vec<TabRecord>,
+}
+
+impl ProfileTabsState {
+    pub fn default_single() -> Self {
+        let id = Uuid::new_v4().to_string();
+        Self {
+            active_tab_id: id.clone(),
+            tabs: vec![TabRecord {
+                id,
+                url: "https://www.kaggle.com/code".to_string(),
+                title: "Kaggle".to_string(),
+            }],
+        }
+    }
+}
+
+pub fn tabs_dir() -> PathBuf {
+    config_dir().join("tabs")
+}
+
+pub fn profile_tabs_file(profile_uuid: Uuid) -> PathBuf {
+    tabs_dir().join(format!("{}.json", profile_uuid.to_string().to_lowercase()))
+}
+
+pub fn load_profile_tabs(profile_uuid: Uuid) -> ProfileTabsState {
+    let path = profile_tabs_file(profile_uuid);
+    if let Ok(raw) = fs::read_to_string(&path) {
+        if let Ok(mut st) = serde_json::from_str::<ProfileTabsState>(&raw) {
+            st.tabs.retain(|t| !t.id.is_empty() && !t.url.is_empty());
+            if !st.tabs.is_empty() {
+                if !st.tabs.iter().any(|t| t.id == st.active_tab_id) {
+                    st.active_tab_id = st.tabs[0].id.clone();
+                }
+                return st;
+            }
+        }
+    }
+    ProfileTabsState::default_single()
+}
+
+pub fn save_profile_tabs(profile_uuid: Uuid, state: &ProfileTabsState) -> Result<(), String> {
+    let dir = tabs_dir();
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let path = profile_tabs_file(profile_uuid);
+    let tmp = dir.join(format!("{}.tmp", profile_uuid.to_string().to_lowercase()));
+    let json = serde_json::to_string_pretty(state).map_err(|e| e.to_string())?;
+    fs::write(&tmp, format!("{json}\n")).map_err(|e| e.to_string())?;
+    fs::rename(&tmp, &path).map_err(|e| e.to_string())
+}
+
+pub fn delete_profile_tabs(profile_uuid: Uuid) {
+    let _ = fs::remove_file(profile_tabs_file(profile_uuid));
+}

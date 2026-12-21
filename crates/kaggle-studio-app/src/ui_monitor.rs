@@ -112,6 +112,12 @@ impl MonitorPopoverController {
     }
 
     pub fn rebuild(&self, mtm: MainThreadMarker, popover: Option<&NSPopover>) {
+        crate::objc_helpers::with_callback_scope(crate::objc_helpers::CallbackScope::Monitor, || {
+            self.rebuild_inner(mtm, popover);
+        });
+    }
+
+    fn rebuild_inner(&self, mtm: MainThreadMarker, popover: Option<&NSPopover>) {
         let pal = self.theme.palette();
         let w = 408.0;
         self.timer_labels.borrow_mut().clear();
