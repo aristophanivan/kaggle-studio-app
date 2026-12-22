@@ -318,7 +318,15 @@ impl AppState {
             let snaps = api.fetch_all_snapshots(&enriched).await;
             run_on_main(move || {
                 with_app(|st| {
-                    st.snapshots = snaps;
+                    let mut merged = snaps;
+                    for s in &mut merged {
+                        if s.error.is_some() && s.active_kernels.is_empty() {
+                            if let Some(prev) = st.snapshots.iter().find(|p| p.path == s.path) {
+                                s.active_kernels = prev.active_kernels.clone();
+                            }
+                        }
+                    }
+                    st.snapshots = merged;
                     st.is_refreshing = false;
                     st.last_updated = Some(Utc::now());
                     st.update_status_badge();

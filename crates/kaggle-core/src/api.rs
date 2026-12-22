@@ -11,9 +11,10 @@ use futures::future::join_all;
 use reqwest::{Client, RequestBuilder, StatusCode};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
+use tokio::sync::Semaphore;
 
 const KERNELS_BASE: &str = "https://api.kaggle.com/v1/kernels.KernelsApiService";
 const DATASETS_BASE: &str = "https://api.kaggle.com/v1/datasets.DatasetApiService";
@@ -77,6 +78,7 @@ struct RawGetKernelResponse {
 pub struct KaggleApiClient {
     http: Client,
     meta_cache: RwLock<HashMap<(String, String), CachedKernelMeta>>,
+    terminal_cache: RwLock<HashSet<(String, String)>>,
 }
 
 impl Default for KaggleApiClient {
@@ -100,6 +102,7 @@ impl KaggleApiClient {
         Self {
             http,
             meta_cache: RwLock::new(HashMap::new()),
+            terminal_cache: RwLock::new(HashSet::new()),
         }
     }
 
@@ -132,6 +135,11 @@ impl KaggleApiClient {
                     let text = resp.text().await.unwrap_or_default();
                     if status.is_success() {
                         return Ok(text);
+                    }
+                    if status == StatusCode::TOO_MANY_REQUESTS && attempt < 2 {
+                        last_err = "HTTP 429: Too many requests".to_string();
+                        tokio::time::sleep(std::time::Duration::from_millis(800 * (attempt + 1) as u64)).await;
+                        continue;
                     }
                     if matches!(status.as_u16(), 502 | 503 | 504) && attempt < 2 {
                         last_err = format!("HTTP {}", status.as_u16());
@@ -209,7 +217,7 @@ impl KaggleApiClient {
         };
 
         let quota_fut = self.fetch_quota(auth);
-        let kernels_fut = self.fetch_active_kernels(auth);
+        let kernels_fut = self.fetch_active_kernels_best(acc, auth);
         let (quota_res, kernels_res) = tokio::join!(quota_fut, kernels_fut);
 
         let error = match (&quota_res, &kernels_res) {
@@ -251,6 +259,173 @@ impl KaggleApiClient {
         })
     }
 
+    async fn fetch_active_kernels_best(
+        &self,
+        acc: &EnrichedAccount,
+        auth: &AuthKind,
+    ) -> Result<Vec<ActiveKernel>, String> {
+        // Fast, zero-WebKit, zero-429 primary path: 1 single HTTP request using the saved
+        // web cookie vault (~/.config/kaggle-bar/cookies/<profile_uuid>.json).
+        if let Some(list) = self.fetch_active_kernels_via_cookies(acc, auth).await {
+            return Ok(list);
+        }
+        // Fallback for accounts that haven't signed into web yet
+        self.fetch_active_kernels(auth).await
+    }
+
+    async fn fetch_active_kernels_via_cookies(
+        &self,
+        acc: &EnrichedAccount,
+        auth: &AuthKind,
+    ) -> Option<Vec<ActiveKernel>> {
+        #[derive(Deserialize)]
+        struct VaultCookie {
+            name: String,
+            value: String,
+            #[serde(default)]
+            domain: String,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct WebSessionItem {
+            title: Option<String>,
+            date_created: Option<String>,
+            accelerator: Option<String>,
+        }
+        #[derive(Deserialize)]
+        struct WebSessionsResp {
+            sessions: Option<Vec<WebSessionItem>>,
+        }
+
+        let uuid = acc.config.profile_uuid();
+        let path = crate::config::cookies_dir()
+            .join(format!("{}.json", uuid.to_string().to_lowercase()));
+        let raw = std::fs::read_to_string(&path).ok()?;
+        let cookies: Vec<VaultCookie> = serde_json::from_str(&raw).ok()?;
+        let has_auth = cookies.iter().any(|c| c.name == "__Host-KAGGLEID" && !c.value.is_empty());
+        if !has_auth {
+            return None;
+        }
+        let mut xsrf = cookies
+            .iter()
+            .find(|c| c.name == "XSRF-TOKEN" && !c.value.is_empty())
+            .map(|c| c.value.clone())
+            .unwrap_or_default();
+        let mut cookie_pairs: Vec<String> = cookies
+            .iter()
+            .filter(|c| c.domain.to_lowercase().contains("kaggle.com"))
+            .map(|c| format!("{}={}", c.name, c.value))
+            .collect();
+
+        // If XSRF-TOKEN wasn't persisted yet, fetch it once from www.kaggle.com/code
+        if xsrf.is_empty() {
+            let init_hdr = cookie_pairs.join("; ");
+            if let Ok(r) = self
+                .http
+                .get("https://www.kaggle.com/code")
+                .header("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)")
+                .header("Cookie", init_hdr)
+                .send()
+                .await
+            {
+                for val in r.headers().get_all(reqwest::header::SET_COOKIE) {
+                    if let Ok(s) = val.to_str() {
+                        if let Some(kv) = s.split(';').next() {
+                            if let Some(tok) = kv.trim().strip_prefix("XSRF-TOKEN=") {
+                                xsrf = tok.to_string();
+                                cookie_pairs.push(kv.trim().to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if xsrf.is_empty() {
+            return None;
+        }
+
+        let resp = self
+            .http
+            .post("https://www.kaggle.com/api/i/kernels.KernelsService/ListKernelSessions")
+            .header("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)")
+            .header("Content-Type", "application/json")
+            .header("Cookie", cookie_pairs.join("; "))
+            .header("x-xsrf-token", xsrf)
+            .body("{}")
+            .send()
+            .await
+            .ok()?;
+
+        if !resp.status().is_success() {
+            return None;
+        }
+        let body = resp.text().await.ok()?;
+        let parsed: WebSessionsResp = serde_json::from_str(&body).ok()?;
+        let items = parsed.sessions.unwrap_or_default();
+        if items.is_empty() {
+            return Some(Vec::new());
+        }
+
+        // Map title -> exact kernel_ref via a single ListKernels call (not rate-limited)
+        let mut title_to_ref: HashMap<String, String> = HashMap::new();
+        if let Ok(raw_list) = self
+            .post_typed::<RawListKernelsResponse>(
+                auth,
+                &format!("{KERNELS_BASE}/ListKernels"),
+                json!({
+                    "group": "PROFILE",
+                    "sortBy": "DATE_RUN",
+                    "pageSize": 30
+                }),
+            )
+            .await
+        {
+            for k in raw_list.kernels.unwrap_or_default() {
+                if let (Some(r), Some(t)) = (k.kernel_ref, k.title) {
+                    title_to_ref.entry(t.to_lowercase()).or_insert(r);
+                }
+            }
+        }
+
+        let mut active: Vec<ActiveKernel> = items
+            .into_iter()
+            .map(|s| {
+                let title = s.title.unwrap_or_else(|| "Kaggle Notebook".to_string());
+                let kernel_ref = title_to_ref
+                    .get(&title.to_lowercase())
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        let slug: String = title
+                            .to_lowercase()
+                            .chars()
+                            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                            .collect();
+                        let slug = slug
+                            .split('-')
+                            .filter(|p| !p.is_empty())
+                            .collect::<Vec<_>>()
+                            .join("-");
+                        format!("{}/{slug}", acc.username)
+                    });
+                let accel = s.accelerator.filter(|a| !a.is_empty() && !a.eq_ignore_ascii_case("none"));
+                let accel_low = accel.as_deref().unwrap_or("").to_lowercase();
+                let enable_tpu = accel_low.contains("tpu");
+                let enable_gpu = !enable_tpu && accel.is_some();
+                ActiveKernel {
+                    kernel_ref,
+                    title,
+                    status: KernelSessionStatus::Running,
+                    started_at: parse_iso8601(s.date_created.as_deref()),
+                    enable_gpu,
+                    enable_tpu,
+                    machine_shape: accel,
+                }
+            })
+            .collect();
+        active.sort_by(|a, b| b.started_at.cmp(&a.started_at));
+        Some(active)
+    }
+
     async fn fetch_active_kernels(&self, auth: &AuthKind) -> Result<Vec<ActiveKernel>, String> {
         let list_url = format!("{KERNELS_BASE}/ListKernels");
         let (by_run_res, by_created_res) = tokio::join!(
@@ -275,8 +450,8 @@ impl KaggleApiClient {
         );
         let raw_list = by_run_res.map_err(|(_, e)| e)?;
 
-        let cutoff = Utc::now() - Duration::hours(24);
-        let mut seen = std::collections::HashSet::new();
+        let cutoff = Utc::now() - Duration::hours(14);
+        let mut seen = HashSet::new();
         let mut candidates: Vec<RawKernelMeta> = Vec::new();
 
         for (idx, item) in raw_list.kernels.unwrap_or_default().into_iter().enumerate() {
@@ -305,17 +480,60 @@ impl KaggleApiClient {
             }
         }
 
-        let futs = candidates
-            .into_iter()
-            .map(|item| self.inspect_kernel_if_active(auth, item));
-        let mut active: Vec<ActiveKernel> = join_all(futs).await.into_iter().flatten().collect();
+        // Skip runs already known to be in an immutable terminal state for this (ref, lastRunTime)
+        candidates.retain(|item| {
+            let Some(ref_str) = item.kernel_ref.as_deref() else {
+                return false;
+            };
+            let last_run = item.last_run_time.as_deref().unwrap_or("");
+            if last_run.is_empty() {
+                return true;
+            }
+            !self
+                .terminal_cache
+                .read()
+                .map(|c| c.contains(&(ref_str.to_string(), last_run.to_string())))
+                .unwrap_or(false)
+        });
+        candidates.truncate(14);
+
+        let sem = Arc::new(Semaphore::new(3));
+        let futs = candidates.into_iter().map(|item| {
+            let sem_c = sem.clone();
+            async move {
+                let _permit = sem_c.acquire().await.ok()?;
+                Some(self.inspect_kernel_if_active(auth, item).await)
+            }
+        });
+        let results = join_all(futs).await;
+        let mut active: Vec<ActiveKernel> = Vec::new();
+        let mut rate_limited = false;
+        for res in results.into_iter().flatten() {
+            match res {
+                Ok(Some(k)) => active.push(k),
+                Ok(None) => {}
+                Err(StatusCode::TOO_MANY_REQUESTS) => rate_limited = true,
+                Err(_) => {}
+            }
+        }
+        if active.is_empty() && rate_limited {
+            return Err("Rate limited by Kaggle API (HTTP 429)".to_string());
+        }
         active.sort_by(|a, b| b.started_at.cmp(&a.started_at));
         Ok(active)
     }
 
-    async fn inspect_kernel_if_active(&self, auth: &AuthKind, item: RawKernelMeta) -> Option<ActiveKernel> {
-        let ref_str = item.kernel_ref?;
-        let (owner, slug) = ref_str.split_once('/')?;
+    async fn inspect_kernel_if_active(
+        &self,
+        auth: &AuthKind,
+        item: RawKernelMeta,
+    ) -> Result<Option<ActiveKernel>, StatusCode> {
+        let Some(ref_str) = item.kernel_ref else {
+            return Ok(None);
+        };
+        let Some((owner, slug)) = ref_str.split_once('/') else {
+            return Ok(None);
+        };
 
         let status_resp: RawKernelStatusResponse = self
             .post_typed(
@@ -324,13 +542,25 @@ impl KaggleApiClient {
                 json!({ "userName": owner, "kernelSlug": slug }),
             )
             .await
-            .ok()?;
+            .map_err(|(code, _)| code)?;
 
-        let status = match status_resp.status.as_deref().unwrap_or("") {
+        let raw_st = status_resp.status.as_deref().unwrap_or("");
+        let status = match raw_st {
             "RUNNING" => KernelSessionStatus::Running,
             "QUEUED" => KernelSessionStatus::Queued,
             "CANCEL_REQUESTED" => KernelSessionStatus::CancelRequested,
-            _ => return None,
+            "COMPLETE" | "ERROR" | "CANCELLED" | "CANCEL_ACKNOWLEDGED" => {
+                if let Some(lr) = item.last_run_time.as_deref().filter(|s| !s.is_empty()) {
+                    if let Ok(mut tc) = self.terminal_cache.write() {
+                        if tc.len() > 500 {
+                            tc.clear();
+                        }
+                        tc.insert((ref_str.clone(), lr.to_string()));
+                    }
+                }
+                return Ok(None);
+            }
+            _ => return Ok(None),
         };
 
         let last_run_key = item.last_run_time.clone().unwrap_or_default();
@@ -383,7 +613,7 @@ impl KaggleApiClient {
             built
         };
 
-        Some(ActiveKernel {
+        Ok(Some(ActiveKernel {
             kernel_ref: ref_str,
             title: meta.title,
             status,
@@ -391,7 +621,7 @@ impl KaggleApiClient {
             enable_gpu: meta.enable_gpu,
             enable_tpu: meta.enable_tpu,
             machine_shape: meta.machine_shape,
-        })
+        }))
     }
 
     // --- CLI High-Speed Native Operations ---
